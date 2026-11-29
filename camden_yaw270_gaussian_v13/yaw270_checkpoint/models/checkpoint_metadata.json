@@ -7,7 +7,7 @@
   "observation_schema": "upstream_point_local_all_headings_v4",
   "upstream_distance_m": 50.0,
   "action_head": "tanh_squashed_gaussian",
-  "action_mode": "yaw_rate",
+  "action_mode": "yaw_target",
   "critic_observation_shape": [
     67
   ],
