@@ -1,0 +1,4 @@
+-r requirements-mappo.txt
+ipykernel>=6
+nbformat>=5
+psutil>=5

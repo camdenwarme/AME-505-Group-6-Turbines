@@ -1,0 +1,10 @@
+{
+  "angle": 270,
+  "update": 24,
+  "validation_mwh": 1.4348929812039595,
+  "actor_hash": "c361b60f9409df12",
+  "wind_speed_m_s": 8.0,
+  "action_mode": "yaw_target",
+  "reward_wake_weight": "gaussian",
+  "num_turbines": 6
+}
