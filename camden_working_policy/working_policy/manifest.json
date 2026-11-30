@@ -1,0 +1,57 @@
+{
+  "controller": "adjacent_greedy_yaw_target_linear_interpolation",
+  "angles_deg": [
+    255,
+    260,
+    265,
+    270,
+    275,
+    280,
+    285
+  ],
+  "policy_weights_are_frozen": true,
+  "specialists": [
+    {
+      "angle": 255,
+      "update": 1,
+      "actor_hash": "69d89d5259e5be67",
+      "models": "yaw255/models"
+    },
+    {
+      "angle": 260,
+      "update": 8,
+      "actor_hash": "d4aca80a59f70bee",
+      "models": "yaw260/models"
+    },
+    {
+      "angle": 265,
+      "update": 20,
+      "actor_hash": "13ec2858f13626af",
+      "models": "yaw265/models"
+    },
+    {
+      "angle": 270,
+      "update": 24,
+      "actor_hash": "c361b60f9409df12",
+      "models": "yaw270/models"
+    },
+    {
+      "angle": 275,
+      "update": 20,
+      "actor_hash": "dbab15dab060cfa4",
+      "models": "yaw275/models"
+    },
+    {
+      "angle": 280,
+      "update": 16,
+      "actor_hash": "397a092175be2d23",
+      "models": "yaw280/models"
+    },
+    {
+      "angle": 285,
+      "update": 16,
+      "actor_hash": "93359357eab79695",
+      "models": "yaw285/models"
+    }
+  ]
+}

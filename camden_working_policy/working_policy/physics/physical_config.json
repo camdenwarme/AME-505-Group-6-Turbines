@@ -1,0 +1,98 @@
+{
+  "floris_version": "4.7",
+  "reference_turbine": "iea_10MW",
+  "floris_turbine_source_sha256": "a21827f3b9da74c5b80dfa6c4fbbafd876b048d8fa9ec64f8c75bd57f4ed34cf",
+  "floris_wake_source_sha256": "f71cf32e51410f5b8d2f59491b9a7bc69b9364c257b15101a0aad5419a8b0be4",
+  "rotor_diameter_m": 130.0,
+  "rotor_radius_m": 65.0,
+  "rotor_area_m2": 13273.228961416877,
+  "hub_height_m": 119.0,
+  "rated_power_w_after_area_scaling": 4310784.613814917,
+  "power_scale_from_198m": 0.4310784613814917,
+  "air_density_kg_m3": 1.225,
+  "isolated_aligned_8mps_table": {
+    "power_w": 1914102.5353535353,
+    "thrust_coefficient": 0.873,
+    "thrust_n_from_ct": 454231.1322260238,
+    "power_coefficient_from_table": 0.4598461539763381
+  },
+  "reference_wind_height_m": 119.0,
+  "turbulence_intensity": 0.03,
+  "wind_shear_exponent": 0.12,
+  "wind_veer_deg": 0.0,
+  "turbine_grid_points_per_dimension": 3,
+  "wake_solver": "TWFSolver",
+  "wake_model": "FLORIS GCH",
+  "op_propagation": "frozen turbulence",
+  "observation_points_per_turbine": 200,
+  "time_step_s": 4.0,
+  "yaw_actuator_cap_deg_s": 6.0,
+  "local_sensor_upwind_distance_m": 50.0,
+  "layout_d": [
+    [
+      0.0,
+      -0.9615384615384616,
+      0.0
+    ],
+    [
+      0.0,
+      0.9615384615384616,
+      0.0
+    ],
+    [
+      3.8461538461538463,
+      -0.9615384615384616,
+      0.0
+    ],
+    [
+      3.8461538461538463,
+      0.9615384615384616,
+      0.0
+    ],
+    [
+      7.6923076923076925,
+      -0.9615384615384616,
+      0.0
+    ],
+    [
+      7.6923076923076925,
+      0.9615384615384616,
+      0.0
+    ]
+  ],
+  "layout_m": [
+    [
+      0.0,
+      -125.0,
+      0.0
+    ],
+    [
+      0.0,
+      125.0,
+      0.0
+    ],
+    [
+      500.0,
+      -125.0,
+      0.0
+    ],
+    [
+      500.0,
+      125.0,
+      0.0
+    ],
+    [
+      1000.0,
+      -125.0,
+      0.0
+    ],
+    [
+      1000.0,
+      125.0,
+      0.0
+    ]
+  ],
+  "power_curve_file": "power_thrust_curve_130m.csv",
+  "effective_turbine_file": "floris_turbine_130m_effective.yaml",
+  "wake_parameter_file": "floris_gch_wake.yaml"
+}

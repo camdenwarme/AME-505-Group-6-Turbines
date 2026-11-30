@@ -1,0 +1,54 @@
+{
+  "format_version": 7,
+  "num_agents": 6,
+  "actor_observation_shape": [
+    11
+  ],
+  "observation_schema": "upstream_point_local_all_headings_v4",
+  "upstream_distance_m": 50.0,
+  "action_head": "tanh_squashed_gaussian",
+  "action_mode": "yaw_rate",
+  "critic_observation_shape": [
+    67
+  ],
+  "remaining_time_index": 30,
+  "layout_d": [
+    [
+      0.0,
+      -0.9615384615384616,
+      0.0
+    ],
+    [
+      0.0,
+      0.9615384615384616,
+      0.0
+    ],
+    [
+      3.8461538461538463,
+      -0.9615384615384616,
+      0.0
+    ],
+    [
+      3.8461538461538463,
+      0.9615384615384616,
+      0.0
+    ],
+    [
+      7.6923076923076925,
+      -0.9615384615384616,
+      0.0
+    ],
+    [
+      7.6923076923076925,
+      0.9615384615384616,
+      0.0
+    ]
+  ],
+  "total_rated_power_w": 25864707.682889506,
+  "individual_value": "aligned_reference_plus_discounted_remaining_horizon_residual",
+  "team_value": "discounted_remaining_horizon_times_per_step_value",
+  "reward_schema": "own_plus_wind_projected_delayed_power_v8",
+  "critic_signal": "individual_farm_contribution",
+  "ghost_steps": 33,
+  "delay_reward_mode": "delayed"
+}
