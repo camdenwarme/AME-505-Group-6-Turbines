@@ -1,1 +1,8 @@
 /rl_runs/
+
+# Python bytecode
+__pycache__/
+
+# Camden's policy files (local clone of mappo_6_camden) and generated evaluation output
+/camden_policy_eval/camden_branch/
+/camden_policy_eval/results/

@@ -1,5 +1,83 @@
 # Changelog
 
+## 2026-12-03: `--eval-wind-knot-interval`, `--actor-layers`
+
+`--eval-wind-knot-interval S` (default: the training interval) sets the knot
+spacing of the evaluation scenarios only (`train_mappo.make_wind_configs`), so
+slow training wind keeps today's evaluation scenarios. `--actor-layers N`
+deepens only the actors' MLP (`deepen_actor_mlp` / graph actor args).
+
+## 2026-12-01: `--exploration-hold`, `--lr-final-fraction`, `--eval-scenarios`
+
+All default to today's behaviour. `--exploration-hold K` holds each turbine's
+pre-squash exploration draw for K training steps (bounded_action_head
+`held_noise`, drawn in SharedCriticRunner.collect; a heuristic, not gSDE).
+`--lr-final-fraction f` ends the linear LR decay at f × lr. `--eval-scenarios
+N` adds evaluation scenarios 1..N−1 (scenario 0 and its files unchanged) with
+`evaluation_scenarios.csv` and best-model selection by mean % gain.
+
+## 2026-12-01: `--yaw-prior lut` (residual on a yaw lookup table), `eval_lut_controller.py`
+
+`eval_lut_controller.py` runs the FLORIS SerialRefine table
+`luts/six_turbines_close_floris_8ms.csv` as a controller on the evaluation
+episodes (+20.1% dynamic, +32.7% steady 270° vs wind-aligned; FLORIS yaw sign =
+env offset sign). `--yaw-prior lut --yaw-prior-file PATH` (default `none`,
+offset actions only) makes each target clip(LUT + action); zero action equals
+the table controller. Recorded in checkpoint metadata (with the table) and the
+ProcessVecEnv snapshot; `restore()` refuses a mismatch.
+
+## 2026-12-01: `--wake-credit-scale`, `--actor-wake-features`
+
+Both are off by default (observations, rewards, critic state and checkpoints
+unchanged), recorded in checkpoint metadata and the ProcessVecEnv snapshot,
+and `restore()` refuses a mismatch.
+
+- `--wake-credit-scale K`: the delayed downstream credit and the matching term
+  of the individual aligned reference are multiplied by K (delayed_wake only).
+- `--actor-wake-features on`: 2(N−1) values per actor in its local block,
+  `[w_ij, signed crosswind offset / D (±3)]` for each other turbine, from the
+  same OP-trail projection as the delayed reward. `wake_membership()` now also
+  returns the signed offsets.
+
+## 2026-12-01: `--ambient-wind-obs`; FLORIS stack-inspection leak fix
+
+- `--ambient-wind-obs on` (default `off`, which leaves observations, critic
+  state and checkpoints unchanged): each actor's local input and the critic
+  state gain the ambient inflow `[speed / 10, sin(dir), cos(dir)]` sampled from
+  the wind scenario. With the graph layer, they extend the actor's local block
+  (the actor's split spec gets `local_features = 6`). Checkpoint metadata key
+  `ambient_wind_obs`; `restore()` refuses a mismatch.
+- `WindFarmEnv.reset` gives `floris.type_dec` a filename-only `inspect.stack()`.
+  FLORIS's `convert_to_path` read every caller's source file ~12 times per
+  step; in `--parallel-episodes` workers those reads went through uv's Python
+  directory junction, which leaked NTFS FCBs of nonpaged kernel pool (tag NtFC,
+  ~100 KB per worker step) until the 2026-11-29 runs failed with WinError 1450.
+  Paths are unchanged, the leak is gone and steps are ~4x faster.
+
+## 2026-11-29: 3 deg/s yaw rate, Gaussian wake credit, Camden's power term and critic options
+
+- Default yaw-rate limit is now 3 deg/s (`WindFarmEnv(yaw_rate_limit=3.0)`,
+  `--yaw-rate-limit 3`), for the policies and for the `wind_aligned` and
+  yaw-tracking benchmarks, which use `env.yaw_rate_limit` (the entry below
+  about [-6, 6] deg/s describes the old default). Charts label the benchmark
+  "Wind-aligned benchmark (rate-limited)".
+- `--wake-weighting gaussian` (default `binary`): the delayed reward credits
+  each waked turbine's energy times the aligned FLORIS Gauss/Jimenez hub-height
+  profile (port of Camden's `_gaussian_weight`, `mappo_6_camden` b7beb63),
+  evaluated with yaw 0 and the aligned Ct at the ambient speed, so steering a
+  wake onto a turbine cannot raise reward. The critic state carries the weight
+  matrix instead of the 0/1 mask (same size); `wake_sources` become
+  (source, age, weight).
+- `--power-term instantaneous` (default `interval`): per-tick power / rating as
+  the reward, Camden's power term. Energy metrics are unchanged.
+- `--individual-reference zero` (default `aligned`): individual critics learn
+  their whole return (Camden's v8).
+- `--enable-feature-normalization`: light_mappo's input LayerNorm for actors and
+  critics; the graph actor's raw local input gets its own LayerNorm.
+- `--parallel-episodes on` / `--threads-per-worker`: one worker process per
+  episode with `--episodes-per-update E` (`parallel_env.py`, from
+  `mappo_4_turbines_jack`); results identical to the sequential path.
+
 ## 2026-11-24: Rate-limited wind-aligned benchmark (`wind_aligned`)
 
 Ported from Jack Brower's `mappo_4_turbines_jack` commit `e8bf437` (only the

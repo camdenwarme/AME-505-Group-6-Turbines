@@ -11,6 +11,25 @@ import sys
 ROOT = Path(__file__).resolve().parent
 
 
+def make_wind_configs(args):
+    """(training, evaluation) WindProfileConfig.
+
+    --eval-wind-knot-interval (default: --wind-knot-interval) applies to the
+    evaluation and benchmark scenarios only, so training can use slower wind
+    while evaluation replays the usual scenarios.
+    """
+    from wind_profiles import WindProfileConfig
+    wind_settings = dict(mode=args.wind_mode, speed_min=args.wind_speed_min,
+                         speed_max=args.wind_speed_max,
+                         direction_half_width=args.wind_direction_half_width,
+                         knot_interval_s=args.wind_knot_interval)
+    eval_interval = getattr(args, "eval_wind_knot_interval", None)
+    eval_settings = (wind_settings if eval_interval is None
+                     else {**wind_settings, "knot_interval_s": eval_interval})
+    return (WindProfileConfig(seed=args.wind_seed, **wind_settings),
+            WindProfileConfig(seed=args.eval_wind_seed, **eval_settings))
+
+
 def main():
     bootstrap = argparse.ArgumentParser(add_help=False)
     bootstrap.add_argument("--mappo-path", type=Path, default=ROOT.parent / "light_mappo")
@@ -52,6 +71,13 @@ def main():
     bootstrap.add_argument("--episodes-per-update", type=int, default=1,
                            help="Complete training episodes per PPO update. Each runs in its own "
                                 "simulator, stepped one after another in this process. 1 = original behaviour.")
+    # Process-based episode workers (parallel_env.py, from mappo_4_turbines_jack). Off = DummyVecEnv.
+    bootstrap.add_argument("--parallel-episodes", choices=("off", "on"), default="off",
+                           help="With --episodes-per-update E > 1: on runs each of the E simulators in its "
+                                "own process, so they step at the same time on separate cores. Same results "
+                                "as off; uses about E cores.")
+    bootstrap.add_argument("--threads-per-worker", type=int, default=1,
+                           help="With --parallel-episodes on: NumPy/BLAS/torch threads in each worker.")
     # Neighbour-graph actor encoder (README_GRAPH_LAYER.md). Off = original actors.
     bootstrap.add_argument("--graph-layer", choices=("off", "on"), default="off",
                            help="Add a graph-attention encoder over neighbouring turbines in front of each actor.")
@@ -65,6 +91,72 @@ def main():
     bootstrap.add_argument("--graph-messages", choices=("both", "upwind"), default="both",
                            help="both: every link carries messages both ways, weighted by wind-frame edge "
                                 "features; upwind: drop messages from turbines downstream of the receiver.")
+    # Yaw-offset actions (README_QUICKSTART.md). Default "rate" = original behaviour.
+    bootstrap.add_argument("--action-mode", choices=("rate", "offset"), default="rate",
+                           help="rate: actions are yaw rates in deg/s. offset: actions are target yaw "
+                                "misalignments in degrees, tracked at up to --yaw-rate-limit deg/s; "
+                                "offset 0 equals the wind-aligned benchmark.")
+    bootstrap.add_argument("--max-yaw-offset", type=float, default=30.0,
+                           help="With --action-mode offset, bound on the target misalignment (degrees).")
+    bootstrap.add_argument("--yaw-rate-limit", type=float, default=3.0,
+                           help="Actuator yaw-rate limit in deg/s (both action modes).")
+    bootstrap.add_argument("--action-std-init", type=float, default=None,
+                           help="Initial exploration std of each actor, in action units "
+                                "(deg/s or degrees). Default: light_mappo's 1.0.")
+    # Experimental delayed downstream reward (NOTES_PER_TURBINE_CREDIT.md, option 1
+    # with delay crediting). Default "own" = original behaviour.
+    bootstrap.add_argument("--individual-reward", choices=("own", "delayed_wake"), default="own",
+                           help="own: each actor's individual reward is its own energy. delayed_wake: "
+                                "own energy plus the energy of every turbine its wake reaches, credited "
+                                "back to the step that wake left (delay and membership from OFF's wake "
+                                "trail). Use with --team-reward-weight 0.")
+    bootstrap.add_argument("--wake-margin-d", type=float, default=2.0,
+                           help="With --individual-reward delayed_wake, sideways distance (rotor "
+                                "diameters) from a wake trail within which a turbine counts as waked.")
+    bootstrap.add_argument("--wake-weighting", choices=("binary", "gaussian"), default="binary",
+                           help="With --individual-reward delayed_wake: binary credits a waked turbine's "
+                                "full energy; gaussian weights it by the aligned FLORIS Gauss/Jimenez wake "
+                                "profile at that turbine's distance from the wake trail (Camden's v13).")
+    bootstrap.add_argument("--power-term", choices=("interval", "instantaneous"), default="interval",
+                           help="interval: each reward is the turbine's trapezoid interval energy / (10 MW * dt). "
+                                "instantaneous: its power just measured / 10 MW (Camden's v13 power term); "
+                                "team reward likewise. Energy metrics are unchanged.")
+    bootstrap.add_argument("--individual-reference", choices=("aligned", "zero"), default="aligned",
+                           help="Reference the individual critics learn a residual from. aligned: analytic "
+                                "aligned-power return. zero: none, each learns its whole return (Camden's v8).")
+    bootstrap.add_argument("--eval-wind-knot-interval", type=float, default=None,
+                           help="Seconds between wind knots in the evaluation/benchmark scenarios only. "
+                                "Default: --wind-knot-interval.")
+    bootstrap.add_argument("--actor-layers", type=int, default=None,
+                           help="Hidden-to-hidden layers in each actor's MLP (light_mappo layer_N for the "
+                                "actors only); critics keep --layer_N. Default: actors use --layer_N.")
+    bootstrap.add_argument("--exploration-hold", type=int, default=1,
+                           help="Training rollouts: keep each turbine's exploration draw for K steps "
+                                "(redrawn every K steps and at each episode reset). 1 = a fresh draw every step.")
+    bootstrap.add_argument("--lr-final-fraction", type=float, default=0.0,
+                           help="With --use_linear_lr_decay: decay linearly from lr to this fraction of lr.")
+    bootstrap.add_argument("--eval-scenarios", type=int, default=1,
+                           help="Greedy evaluation (and the aligned benchmark) on this many fixed scenarios; "
+                                "models_best uses the mean % gain over the wind-aligned benchmark when > 1.")
+    bootstrap.add_argument("--yaw-prior", choices=("none", "lut"), default="none",
+                           help="lut: each offset target is clip(LUT_i(ambient direction) + action_i), so the "
+                                "policy learns a residual on the table in --yaw-prior-file (offset actions only).")
+    bootstrap.add_argument("--yaw-prior-file", type=Path, default=None,
+                           help="With --yaw-prior lut: CSV 'direction,T1,...,TN' of yaw targets (deg).")
+    bootstrap.add_argument("--wake-credit-scale", type=float, default=1.0,
+                           help="With --individual-reward delayed_wake: multiply the downstream credit "
+                                "(and the matching aligned-reference term) by this factor K.")
+    bootstrap.add_argument("--actor-wake-features", choices=("off", "on"), default="off",
+                           help="on: each actor's own observation also gets, for every other turbine, its "
+                                "current wake weight and the signed crosswind offset (D, +/-3) of that "
+                                "turbine from this turbine's wake trail. Critic inputs unchanged.")
+    bootstrap.add_argument("--ambient-wind-obs", choices=("off", "on"), default="off",
+                           help="on: every actor's own observation and the critic state also get the farm's "
+                                "ambient inflow [speed / 10 m/s, sin(direction), cos(direction)].")
+    bootstrap.add_argument("--enable-feature-normalization", action="store_true",
+                           help="Turn on light_mappo's input LayerNorm for actors and critics "
+                                "(this script otherwise defaults it off).")
+    bootstrap.add_argument("--delayed-tail-mask", choices=("on", "off"), default="on", help="With --individual-reward delayed_wake: on leaves the final steps whose wakes cannot arrive before the episode ends out of the actor update; off trains on them.")
     integration, _ = bootstrap.parse_known_args()
     mappo = integration.mappo_path.resolve()
     if not (mappo / "config.py").is_file():
@@ -90,6 +182,9 @@ def main():
                         ppo_epoch=10)
     args = parser.parse_args()
     args.share_policy = False
+    if args.enable_feature_normalization:
+        # light_mappo's own flag can only switch it off, and this script defaults it off.
+        args.use_feature_normalization = True
     if not args.use_centralized_V:
         parser.error("The turbine setup requires a shared centralized critic.")
     if args.use_popart or args.use_valuenorm:
@@ -111,6 +206,25 @@ def main():
     # --n_rollout_threads stays rejected above; this flag is the only way in.
     if args.episodes_per_update < 1:
         parser.error("episodes-per-update must be at least 1.")
+    if args.yaw_prior == "lut":
+        if args.action_mode != "offset":
+            parser.error("--yaw-prior lut requires --action-mode offset.")
+        if args.yaw_prior_file is None:
+            parser.error("--yaw-prior lut requires --yaw-prior-file.")
+    elif args.yaw_prior_file is not None:
+        parser.error("--yaw-prior-file is only used with --yaw-prior lut.")
+    if args.actor_layers is not None and args.actor_layers < 1:
+        parser.error("actor-layers must be at least 1.")
+    if args.exploration_hold < 1:
+        parser.error("exploration-hold must be at least 1.")
+    if not 0.0 <= args.lr_final_fraction <= 1.0:
+        parser.error("lr-final-fraction must be between 0 and 1.")
+    if args.eval_scenarios < 1:
+        parser.error("eval-scenarios must be at least 1.")
+    if args.threads_per_worker < 1:
+        parser.error("threads-per-worker must be at least 1.")
+    if args.parallel_episodes == "on" and args.episodes_per_update < 2:
+        parser.error("--parallel-episodes on needs --episodes-per-update 2 or more.")
     if args.episodes_per_update > 1:
         if args.num_env_steps % (args.episode_length * args.episodes_per_update):
             parser.error("With --episodes-per-update E, num_env_steps must be a multiple of "
@@ -122,12 +236,7 @@ def main():
     args.wind_seed = args.seed if args.wind_seed is None else args.wind_seed
     args.eval_wind_seed = args.seed if args.eval_wind_seed is None else args.eval_wind_seed
     try:
-        wind_settings = dict(mode=args.wind_mode, speed_min=args.wind_speed_min,
-                             speed_max=args.wind_speed_max,
-                             direction_half_width=args.wind_direction_half_width,
-                             knot_interval_s=args.wind_knot_interval)
-        train_wind = WindProfileConfig(seed=args.wind_seed, **wind_settings)
-        eval_wind = WindProfileConfig(seed=args.eval_wind_seed, **wind_settings)
+        train_wind, eval_wind = make_wind_configs(args)
         layout_spec = None if args.layout_file is None else load_layout(args.layout_file)
         layout = None if layout_spec is None else layout_spec.positions_d
         graph = None
@@ -145,9 +254,32 @@ def main():
                                              messages=args.graph_messages)
         # Multi-episode batches: environment_id gives each training simulator its
         # own seeded wind stream; environment 0 is the original single environment.
-        train_envs = [WindFarmEnv(args.episode_length, args.dt, args.wind_speed,
-                                  args.wind_direction, layout=layout, wind_config=train_wind,
-                                  wind_stream=0, environment_id=index, graph=graph)
+        # Shared by training and evaluation envs (the policy sees the same inputs in both).
+        yaw_prior_table = None
+        if args.yaw_prior == "lut":
+            from yaw_prior import load_lut
+            yaw_prior_table = load_lut(args.yaw_prior_file if args.yaw_prior_file.is_absolute()
+                                       else ROOT / args.yaw_prior_file)
+        action_settings = dict(action_mode=args.action_mode, max_yaw_offset=args.max_yaw_offset,
+                               yaw_prior_table=yaw_prior_table,
+                               yaw_rate_limit=args.yaw_rate_limit,
+                               ambient_wind_obs=args.ambient_wind_obs == "on",
+                               actor_wake_features=args.actor_wake_features == "on")
+        if args.action_std_init is not None and not (np.isfinite(args.action_std_init)
+                                                     and args.action_std_init > 0):
+            raise ValueError("action-std-init must be positive.")
+        # Only the training environments report wake membership; evaluation
+        # scores farm energy and is unchanged.
+        train_env_args = (args.episode_length, args.dt, args.wind_speed, args.wind_direction)
+
+        def train_env_kwargs(index):
+            return dict(layout=layout, wind_config=train_wind, wind_stream=0, environment_id=index,
+                        graph=graph, individual_reward=args.individual_reward,
+                        wake_margin_d=args.wake_margin_d, wake_weighting=args.wake_weighting,
+                        power_term=args.power_term, wake_credit_scale=args.wake_credit_scale,
+                        **action_settings)
+
+        train_envs = [WindFarmEnv(*train_env_args, **train_env_kwargs(index))
                       for index in range(args.episodes_per_update)]
         env = train_envs[0]
     except (ValueError, OSError, TypeError) as exc:
@@ -190,17 +322,29 @@ def main():
     for index, train_env in enumerate(train_envs):
         # Seeds only the (unused) gym action-space samplers; environment 0 keeps the old seed.
         train_env.seed(args.seed + index * train_env.num_agents)
-    # Default arguments bind each environment now, not the loop's last value.
-    envs = DummyVecEnv([lambda train_env=train_env: train_env for train_env in train_envs])
+    if args.parallel_episodes == "on":
+        # Each worker builds and seeds the same environment as train_envs[index];
+        # the parent's copies only provide metadata and are never stepped.
+        from parallel_env import ProcessVecEnv, WindFarmFactory
+        envs = ProcessVecEnv([WindFarmFactory(train_env_args, train_env_kwargs(index),
+                                              args.seed + index * env.num_agents)
+                              for index in range(args.episodes_per_update)],
+                             gamma=args.gamma, threads=args.threads_per_worker)
+        print(f"Episode worker processes: {envs.worker_pids}", flush=True)
+    else:
+        # Default arguments bind each environment now, not the loop's last value.
+        envs = DummyVecEnv([lambda train_env=train_env: train_env for train_env in train_envs])
     # models/ is overwritten every episode. Keep a separate copy of the policy
     # with the highest greedy-evaluation farm energy seen so far.
     best_evaluation = {"episode": None, "farm_energy_mwh": float("-inf")}
+    # --eval-scenarios > 1: wind-aligned benchmark energy per extra scenario index.
+    scenario_benchmarks = {}
     evaluation_videos = not (args.no_video or args.final_video)
 
     def make_evaluation_env():
         return WindFarmEnv(args.episode_length, args.dt, args.wind_speed,
                            args.wind_direction, layout=env.layout_d,
-                           wind_config=eval_wind, wind_stream=1, graph=graph)
+                           wind_config=eval_wind, wind_stream=1, graph=graph, **action_settings)
 
     def refresh_charts():
         """Rebuild every chart and the HTML report from the CSVs written so far.
@@ -223,6 +367,66 @@ def main():
             except Exception as error:  # noqa: BLE001 -- charts must not end a long run
                 print(f"Chart refresh skipped {function.__name__}: {error}", flush=True)
 
+    def evaluate_extra_scenarios(evaluation_env, policies, episode, records):
+        """Scenarios 1..N-1 plus the mean % gain; returns True for a new best mean gain.
+
+        Scenario 0 is the one evaluated above (unchanged files and charts).
+        Everything here goes to evaluation_scenarios.csv.
+        """
+        from evaluate_wind_farm import evaluate_episode, evaluation_scenarios
+        scenarios = evaluation_scenarios(evaluation_env, args.eval_scenarios)
+        rows = []
+        for k, scenario in enumerate(scenarios):
+            if k == 0:
+                greedy = records[-1]
+                if 0 not in scenario_benchmarks:
+                    aligned = [r for r in records if r["policy"] == "wind_aligned"]
+                    evaluation_env.yaw_prior_active = False
+                    scenario_benchmarks[0] = float(
+                        aligned[0]["farm_energy_mwh"] if aligned else
+                        evaluate_episode(evaluation_env, scenario=scenario, wind_aligned=True)["farm_energy_mwh"])
+                    evaluation_env.yaw_prior_active = True
+            else:
+                path = run_dir / f"evaluation_wind_scenario{k}.json"
+                if not path.exists():
+                    path.write_text(json.dumps(scenario.to_dict(), indent=2))
+                if k not in scenario_benchmarks:
+                    evaluation_env.yaw_prior_active = False
+                    aligned = evaluate_episode(evaluation_env, scenario=scenario, wind_aligned=True,
+                                               trajectory_path=run_dir / f"wind_aligned_scenario{k}_steps.csv")
+                    evaluation_env.yaw_prior_active = True
+                    scenario_benchmarks[k] = float(aligned["farm_energy_mwh"])
+                    rows.append({"episode": episode, "scenario_index": k, "policy": "wind_aligned",
+                                 "scenario_id": aligned["scenario_id"],
+                                 "farm_energy_mwh": aligned["farm_energy_mwh"], "gain_pct": 0.0})
+                greedy = evaluate_episode(
+                    evaluation_env, policies, scenario=scenario,
+                    trajectory_path=run_dir / f"evaluation_episode{episode}_scenario{k}_steps.csv")
+            gain = (float(greedy["farm_energy_mwh"]) / scenario_benchmarks[k] - 1.0) * 100.0
+            rows.append({"episode": episode, "scenario_index": k, "policy": "greedy",
+                         "scenario_id": greedy["scenario_id"], "farm_energy_mwh": greedy["farm_energy_mwh"],
+                         "gain_pct": gain})
+        gains = [row["gain_pct"] for row in rows if row["policy"] == "greedy"]
+        mean_gain = float(np.mean(gains))
+        rows.append({"episode": episode, "scenario_index": "mean", "policy": "greedy",
+                     "scenario_id": "", "farm_energy_mwh": float(np.mean(
+                         [row["farm_energy_mwh"] for row in rows if row["policy"] == "greedy"])),
+                     "gain_pct": mean_gain})
+        path = run_dir / "evaluation_scenarios.csv"
+        new_file = not path.exists()
+        with path.open("a", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            if new_file:
+                writer.writeheader()
+            writer.writerows(rows)
+        print(f"Evaluation episode {episode} greedy over {len(gains)} scenarios: "
+              + ", ".join(f"{g:+.2f}%" for g in gains) + f"; mean {mean_gain:+.2f}%", flush=True)
+        if mean_gain > best_evaluation.get("mean_gain_pct", float("-inf")):
+            best_evaluation["mean_gain_pct"] = mean_gain
+            best_evaluation["scenario_gain_pct"] = gains
+            return True
+        return False
+
     def record_evaluation(episode, policies):
         from evaluate_wind_farm import WIND_ALIGNED_POLICY, evaluate_episode
         # Separate simulator: evaluation must not reset the training environment
@@ -240,6 +444,8 @@ def main():
             # A physically simulated aligned benchmark is optional; individual
             # GAE baseline values are computed analytically without that rollout.
             records = []
+            # The aligned benchmarks never use the yaw prior (zero offsets = wind-aligned).
+            evaluation_env.yaw_prior_active = False
             if episode == 0 and args.wind_aligned_episode_zero:
                 records.append({"episode": episode, "policy": WIND_ALIGNED_POLICY,
                                 **evaluate_episode(evaluation_env, scenario=scenario, wind_aligned=True,
@@ -249,6 +455,15 @@ def main():
                 records.append({"episode": episode, "policy": kind,
                                 **evaluate_episode(evaluation_env, scenario=scenario,
                                   trajectory_path=run_dir / f"{kind}_steps.csv")})
+            evaluation_env.yaw_prior_active = True
+            if episode == 0 and args.yaw_prior == "lut":
+                # LUT-only controller (zero residual) on the same scenario.
+                records.append({"episode": episode, "policy": "lut_baseline",
+                                **evaluate_episode(evaluation_env, scenario=scenario, wind_aligned=True,
+                                  trajectory_path=run_dir / "lut_baseline_steps.csv")})
+                best_evaluation["lut_baseline_mwh"] = float(records[-1]["farm_energy_mwh"])
+                if runner is not None:
+                    runner.lut_baseline_mwh = best_evaluation["lut_baseline_mwh"]
             records.append({"episode": episode, "policy": "greedy",
                             **evaluate_episode(evaluation_env, policies, scenario=scenario,
                               trajectory_path=run_dir / f"evaluation_episode{episode}_steps.csv")})
@@ -263,7 +478,10 @@ def main():
                 print(f"Evaluation episode {episode} {record['policy']}: "
                       f"{record['farm_energy_mwh']:.6f} MWh", flush=True)
             greedy_energy = float(records[-1]["farm_energy_mwh"])
-            if runner is not None and greedy_energy > best_evaluation["farm_energy_mwh"]:
+            improved = greedy_energy > best_evaluation["farm_energy_mwh"]
+            if args.eval_scenarios > 1:
+                improved = evaluate_extra_scenarios(evaluation_env, policies, episode, records)
+            if runner is not None and improved:
                 best_evaluation.update(episode=episode, farm_energy_mwh=greedy_energy)
                 best_dir = run_dir / "models_best"
                 runner.save(best_dir)

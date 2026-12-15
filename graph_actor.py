@@ -78,10 +78,18 @@ class GraphActorBase(nn.Module):
         # Reuse the upstream MLP so --layer_N, --hidden_size, --use_ReLU,
         # --use_orthogonal and --use_feature_normalization keep their meaning.
         self.mlp = MLPBase(args, (spec.local_features + graph_hidden,))
+        # The local [speed, direction, yaw] input is unscaled. With feature
+        # normalization, normalize it on its own first (as light_mappo does for
+        # the plain actor's input), so raw degrees do not dominate the LayerNorm
+        # over the concatenation with the unit-scale graph embedding.
+        self.local_norm = (nn.LayerNorm(spec.local_features)
+                           if getattr(args, "use_feature_normalization", False) else None)
 
     def encode(self, obs):
         """Return (local features, ego graph embedding)."""
         local, nodes, edges, adjacency = self.spec.split(obs)
+        if self.local_norm is not None:
+            local = self.local_norm(local)
         valid = adjacency.diagonal(dim1=-2, dim2=-1)[..., None]        # self-loop marks real nodes
         h = self.embed(nodes) * valid
         for layer in self.layers:

@@ -61,6 +61,88 @@ def _individual_gae(rewards, values, masks, gamma, gae_lambda, use_gae=True):
     return advantages, advantages + values[:-1]
 
 
+def _delayed_wake_rewards(own_rewards, wake_sources, scale=1.0):
+    """Credit each turbine's energy back to the turbines whose wake produced it.
+
+    own_rewards: (T, E, N, 1) own interval energy per step (buffer step t is
+    the interval that ends at the measurement after action t).
+    wake_sources[t][e][j]: (i, age, weight) from WindFarmEnv: turbine i's wake
+    reaches turbine j at that measurement and left i `age` steps earlier, i.e.
+    at the end of buffer step t - round(age), the step whose action set the yaw.
+    j's energy is credited times weight (1 for binary weighting; (i, age)
+    pairs without a weight also count as 1), times scale (--wake-credit-scale).
+
+    Returns (rewards, tail) where rewards[t, e, i] = own[t, e, i] plus every
+    downstream energy credited to i at step t, and tail[e] is the number of
+    final steps whose wakes cannot arrive before the episode ends (the largest
+    credited age, rounded up). Wakes released before the episode start are
+    credited to nobody.
+    """
+    rewards = np.array(own_rewards, dtype=np.float32, copy=True)
+    steps, envs = rewards.shape[:2]
+    tail = np.zeros(envs, dtype=int)
+    for t_arrive in range(steps):
+        for e in range(envs):
+            for j, sources in enumerate(wake_sources[t_arrive][e]):
+                for source in sources:
+                    # (i, age, weight); older (i, age) pairs count with weight 1.
+                    i, age = source[0], source[1]
+                    weight = source[2] if len(source) > 2 else 1.0
+                    if scale != 1.0:
+                        weight = scale * weight
+                    tail[e] = max(tail[e], int(np.ceil(age)))
+                    t_release = t_arrive - int(round(age))
+                    if t_release >= 0:
+                        rewards[t_release, e, int(i)] += weight * own_rewards[t_arrive, e, j]
+    return rewards, np.minimum(tail, steps)
+
+
+class HeldExplorationNoise:
+    """--exploration-hold K: one standard-normal draw per env and turbine, redrawn every K steps.
+
+    Step 0 of every episode (all rollout environments reset together) always
+    redraws. K = 1 returns None, so actions use the head's own per-step sample.
+    """
+
+    def __init__(self, hold, shape, device):
+        if int(hold) != hold or hold < 1:
+            raise ValueError("exploration_hold must be a positive integer.")
+        self.hold, self.shape, self.device = int(hold), tuple(shape), device
+        self.noise = None
+
+    def draw(self, step):
+        if self.hold == 1:
+            return None
+        if self.noise is None or step % self.hold == 0:
+            self.noise = torch.randn(self.shape, device=self.device)
+        return self.noise
+
+
+def _make_lr_decay(policy, final_fraction):
+    """policy.lr_decay replacement: linear from lr to final_fraction * lr (actor and critic)."""
+    def lr_decay(episode, episodes):
+        factor = 1.0 - (1.0 - final_fraction) * (episode / float(episodes))
+        for group in policy.actor_optimizer.param_groups:
+            group["lr"] = policy.lr * factor
+        for group in policy.critic_optimizer.param_groups:
+            group["lr"] = policy.critic_lr * factor
+    return lr_decay
+
+
+def deepen_actor_mlp(policy, args, obs_space):
+    """--actor-layers (no graph layer): rebuild only the actor's MLPBase with args.layer_N.
+
+    The critics keep their own layer count. The actor optimizer is rebuilt
+    because it held the replaced base's parameters (as install_graph_actor does).
+    """
+    from algorithms.utils.mlp import MLPBase
+    from utils.util import get_shape_from_obs_space
+    device = next(policy.actor.parameters()).device
+    policy.actor.base = MLPBase(args, get_shape_from_obs_space(obs_space)).to(device)
+    policy.actor_optimizer = torch.optim.Adam(policy.actor.parameters(), lr=policy.lr,
+                                              eps=policy.opti_eps, weight_decay=policy.weight_decay)
+
+
 def _critic_return_diagnostics(buffer, value_normalizer):
     """Compare rollout-time farm values to realized discounted team returns.
 
@@ -142,6 +224,12 @@ class SharedCriticRunner(SeparatedRunner):
         self.model_dir = model_dir
         for i, policy in enumerate(self.policy):
             install_bounded_action_head(policy, self.envs.action_space[i])
+        std_init = getattr(args, "action_std_init", None)
+        if std_init is not None:
+            # Latent Gaussian is in action units (bounded_action_head), so this is deg/s or deg.
+            for policy in self.policy:
+                with torch.no_grad():
+                    policy.actor.act.action_out.logstd._bias.fill_(float(np.log(std_init)))
         # Optional neighbour-graph encoder (--graph-layer on). Each turbine keeps
         # its own actor, so each gets its own encoder. Critics are unchanged.
         graphs = {id(getattr(env, "graph", None)): getattr(env, "graph", None) for env in self.envs.envs}
@@ -149,13 +237,37 @@ class SharedCriticRunner(SeparatedRunner):
             raise ValueError("Either every rollout environment uses the neighbour graph or none does.")
         self.graph = next(iter(graphs.values()))
         self.graph_settings = None
+        # --actor-layers N: the actors' MLP gets N hidden-to-hidden layers (light_mappo
+        # layer_N); critics keep --layer_N. None = actors use --layer_N (today).
+        actor_layers = getattr(args, "actor_layers", None)
+        self.actor_layers = None if actor_layers is None else int(actor_layers)
+        actor_args = args
+        if self.actor_layers is not None:
+            if self.actor_layers < 1:
+                raise ValueError("actor_layers must be at least 1.")
+            actor_args = copy.copy(args)
+            actor_args.layer_N = self.actor_layers
+            if self.graph is None:
+                for i, policy in enumerate(self.policy):
+                    deepen_actor_mlp(policy, actor_args, self.envs.observation_space[i])
+        # --ambient-wind-obs widens each actor's own (local) block by the ambient wind.
+        self.ambient_wind_obs = bool(getattr(self.envs.envs[0], "ambient_wind_obs", False))
+        self.actor_wake_features = bool(getattr(self.envs.envs[0], "actor_wake_features", False))
+        self.wake_credit_scale = float(getattr(self.envs.envs[0], "wake_credit_scale", 1.0))
+        table = getattr(self.envs.envs[0], "yaw_prior_table", None)
+        self.yaw_prior_table = None if table is None else np.asarray(table, dtype=float)
+        # LUT-only controller energy on the evaluation scenario (set by train_mappo at episode 0).
+        self.lut_baseline_mwh = None
         if self.graph is not None:
+            import dataclasses
             from graph_actor import install_graph_actor
             self.graph_settings = {"hidden": int(getattr(args, "graph_hidden", 64)),
                                    "heads": int(getattr(args, "graph_heads", 4)),
                                    "layers": int(getattr(args, "graph_layers", None) or self.graph.hops)}
+            actor_spec = dataclasses.replace(
+                self.graph.spec, local_features=int(getattr(self.envs.envs[0], "local_features", 3)))
             for policy in self.policy:
-                install_graph_actor(policy, self.graph.spec, args, self.graph_settings["hidden"],
+                install_graph_actor(policy, actor_spec, actor_args, self.graph_settings["hidden"],
                                     self.graph_settings["heads"], self.graph_settings["layers"])
         self._episode_callback = config.get("episode_callback")
         self._completed_episodes = 0
@@ -170,6 +282,28 @@ class SharedCriticRunner(SeparatedRunner):
         self.individual_reference = np.zeros(
             (self.episode_length + 1, self.n_rollout_threads, self.num_agents, 1), dtype=np.float32)
         self.individual_horizons = _discounted_horizons(self.episode_length, self.buffer[0].gamma)
+        # Experimental delayed downstream reward (--individual-reward delayed_wake).
+        modes = {getattr(env, "individual_reward", "own") for env in self.envs.envs}
+        if len(modes) != 1:
+            raise ValueError("All rollout environments must use the same individual reward.")
+        self.individual_reward_mode = modes.pop()
+        self._wake_sources = [[[] for _ in range(self.n_rollout_threads)]
+                              for _ in range(self.episode_length)]
+        self._delayed_tail = np.zeros(self.n_rollout_threads, dtype=int)
+        self.delayed_tail_mask = getattr(args, "delayed_tail_mask", "on") == "on"
+        self.held_noise = HeldExplorationNoise(
+            getattr(args, "exploration_hold", 1),
+            (self.n_rollout_threads, self.num_agents, self.envs.action_space[0].shape[0]), self.device)
+        self.lr_final_fraction = float(getattr(args, "lr_final_fraction", 0.0))
+        if not 0.0 <= self.lr_final_fraction <= 1.0:
+            raise ValueError("lr_final_fraction must be between 0 and 1.")
+        if self.lr_final_fraction > 0.0:
+            # Same actor/critic schedule as light_mappo's lr_decay, ending at f * lr.
+            for policy in self.policy:
+                policy.lr_decay = _make_lr_decay(policy, self.lr_final_fraction)
+        self.individual_reference_mode = getattr(args, "individual_reference", "aligned")
+        if self.individual_reference_mode not in ("aligned", "zero"):
+            raise ValueError("individual_reference must be 'aligned' or 'zero'.")
         self.numeric_eval_interval = int(getattr(args, "numeric_eval_interval", 10))
         if self.numeric_eval_interval < 1:
             raise ValueError("numeric_eval_interval must be positive.")
@@ -195,6 +329,8 @@ class SharedCriticRunner(SeparatedRunner):
                              *(f"actor{i}_individual_return" for i in range(self.num_agents)),
                              *(f"actor{i}_individual_value_loss" for i in range(self.num_agents)),
                              *(f"actor{i}_individual_value_rmse" for i in range(self.num_agents)))
+        if self.yaw_prior_table is not None:
+            self._csv_columns = (*self._csv_columns, "lut_baseline_mwh")
         if not self.metrics_path.exists():
             with self.metrics_path.open("w", newline="", encoding="utf-8") as stream:
                 csv.DictWriter(stream, fieldnames=self._csv_columns).writeheader()
@@ -256,6 +392,20 @@ class SharedCriticRunner(SeparatedRunner):
         self._evaluate_episode(0)
         super().run()
 
+    @torch.no_grad()
+    def collect(self, step):
+        noise = self.held_noise.draw(step)
+        if noise is None:
+            return super().collect(step)
+        heads = [policy.actor.act for policy in self.policy]
+        try:
+            for i, head in enumerate(heads):
+                head.held_noise = noise[:, i]
+            return super().collect(step)
+        finally:
+            for head in heads:
+                head.held_noise = None
+
     def _central_observations(self):
         # This integration uses DummyVecEnv with one simulator per collected
         # episode, stepped sequentially (--episodes-per-update). Read the full
@@ -263,6 +413,10 @@ class SharedCriticRunner(SeparatedRunner):
         return np.asarray([env.get_centralized_obs() for env in self.envs.envs], dtype=np.float32)
 
     def _individual_references(self):
+        if self.individual_reference_mode == "zero":
+            # Camden's v8 (DelayedRewardRunner): no aligned reference, so each
+            # individual critic learns its whole (delayed) return from zero.
+            return np.zeros((self.n_rollout_threads, self.num_agents, 1), dtype=np.float32)
         references = np.asarray([env.get_individual_baseline_values(self.buffer[0].gamma)
                                  for env in self.envs.envs], dtype=np.float32)
         if references.shape != (self.n_rollout_threads, self.num_agents) or not np.isfinite(references).all():
@@ -334,6 +488,8 @@ class SharedCriticRunner(SeparatedRunner):
                     self._register_scenario(env.wind_scenario.to_dict(), env_index, "reset",
                                             training_episode=(self._completed_episodes + self.n_rollout_threads
                                                               + env_index + 1))
+            if self.individual_reward_mode == "delayed_wake":
+                self._wake_sources[step][env_index] = [info.get("wake_sources", []) for info in env_infos]
             for i, info in enumerate(env_infos):
                 self._rollout_physical[step, env_index, i] = (
                     info.get("yaw_rate_deg_s", np.nan), info.get("turbine_power_w", np.nan))
@@ -370,6 +526,8 @@ class SharedCriticRunner(SeparatedRunner):
                "episode_end_reward": float(self.buffer[0].rewards[-1].mean())}
         for key in ("scenario_id", "episode_seed", "wind_mode"):
             row[key] = self._episode_conditions.get(key, "")
+        if self.yaw_prior_table is not None and self.lut_baseline_mwh is not None:
+            row["lut_baseline_mwh"] = self.lut_baseline_mwh
         for key in ("ambient_wind_speed_m_s", "ambient_wind_direction_deg"):
             row["end_" + key] = self._episode_conditions.get(key, "")
         for i, info in enumerate(infos):
@@ -483,6 +641,13 @@ class SharedCriticRunner(SeparatedRunner):
                     raise ValueError(f"Shared farm critic requires identical {field} across agents.")
         # Snapshot the rollout-time value error before updating any critics.
         diagnostics = _critic_return_diagnostics(reference, self.critic_trainer.value_normalizer)
+        if self.individual_reward_mode == "delayed_wake":
+            # Episodes must line up with the buffer, so that every credit stays
+            # inside one episode: one complete episode per environment per update.
+            if not (np.all(reference.masks[1:-1] > 0) and np.all(reference.masks[-1] == 0)):
+                raise ValueError("delayed_wake requires one complete episode per environment per update.")
+            self.individual_rewards, self._delayed_tail = _delayed_wake_rewards(
+                self.individual_rewards, self._wake_sources, self.wake_credit_scale)
         # Each individual's aligned reference plus its learned residual forms
         # its value estimate. Freeze both individual and team advantages while
         # updating actors; fit their respective critics afterward.
@@ -533,6 +698,15 @@ class SharedCriticRunner(SeparatedRunner):
             all_mixed_advantages.append(mixed)
             all_ppo_advantages.append(final_advantage)
             trainer._clip_fractions = []
+            active_masks = buffer.active_masks.copy()
+            if self.individual_reward_mode == "delayed_wake" and self.delayed_tail_mask:
+                # The last `tail` actions' wakes never reach a downstream turbine
+                # inside the episode, so their reward would show only the cost of
+                # steering. Leave them out of this actor update (light_mappo also
+                # skips inactive steps when normalizing advantages).
+                for env_index, tail in enumerate(self._delayed_tail):
+                    if tail > 0:
+                        buffer.active_masks[self.episode_length - tail:self.episode_length, env_index] = 0.0
             try:
                 info = trainer.train(buffer)
                 info["ppo_clip_fraction"] = (float(np.mean(trainer._clip_fractions))
@@ -540,6 +714,7 @@ class SharedCriticRunner(SeparatedRunner):
                 infos.append(info)
             finally:
                 buffer.returns[:-1] = farm_returns
+                buffer.active_masks[:] = active_masks
 
         team_returns = _discounted_returns(reference.rewards, reference.masks, reference.gamma)
         self._append_rollout_steps(team_values, team_returns, team_advantage_snapshot,
@@ -612,6 +787,33 @@ class SharedCriticRunner(SeparatedRunner):
             "individual_value": "aligned_reference_plus_discounted_remaining_horizon_residual",
             "team_value": "discounted_remaining_horizon_times_per_step_value",
         }
+        # Only offset-action checkpoints carry this key, so rate checkpoints are unchanged.
+        # Only delayed-reward checkpoints carry this key (their critic state is larger).
+        if self.individual_reward_mode != "own":
+            metadata["individual_reward"] = self.individual_reward_mode
+        # Only ambient-wind checkpoints carry this key (actor and critic inputs gain the ambient wind).
+        if self.ambient_wind_obs:
+            metadata["ambient_wind_obs"] = True
+        # Only checkpoints trained with these options carry their keys.
+        if self.actor_layers is not None:
+            metadata["actor_layers"] = self.actor_layers
+        if self.actor_wake_features:
+            metadata["actor_wake_features"] = True
+        if self.wake_credit_scale != 1.0:
+            metadata["wake_credit_scale"] = self.wake_credit_scale
+        if self.yaw_prior_table is not None:
+            metadata["yaw_prior"] = {"kind": "lut", "table": self.yaw_prior_table.tolist()}
+        # Only zero-reference checkpoints carry this key (their individual critics learn whole returns).
+        if self.individual_reference_mode != "aligned":
+            metadata["individual_reference"] = self.individual_reference_mode
+        # Only feature-normalized checkpoints carry this key (actors and critics gain LayerNorms).
+        if getattr(self.all_args, "use_feature_normalization", False):
+            metadata["feature_normalization"] = True
+        # Only Gaussian-weighted checkpoints carry this key; the critic state size is unchanged.
+        if getattr(env, "wake_weighting", "binary") != "binary":
+            metadata["wake_weighting"] = env.wake_weighting
+        if getattr(env, "action_mode", "rate") != "rate":
+            metadata["action_mode"] = {"mode": env.action_mode, "max_yaw_offset": env.max_yaw_offset}
         # Only graph checkpoints carry this key, so graph-off checkpoints are unchanged.
         if self.graph is not None:
             metadata["actor_graph"] = {**self.graph.describe(), **self.graph_settings}
@@ -640,6 +842,22 @@ class SharedCriticRunner(SeparatedRunner):
         expected = self._checkpoint_metadata()
         if "actor_graph" in metadata and "actor_graph" not in expected:
             raise ValueError("Checkpoint actors use the neighbour graph; rerun with --graph-layer on and the same layout file.")
+        if metadata.get("actor_layers") != self.actor_layers:
+            raise ValueError("Checkpoint and run differ in --actor-layers (actor network depth); "
+                             "rerun with the same setting.")
+        if bool(metadata.get("actor_wake_features")) != self.actor_wake_features:
+            raise ValueError("Checkpoint and run differ in --actor-wake-features (actor input size); "
+                             "rerun with the same setting.")
+        if metadata.get("yaw_prior") != expected.get("yaw_prior"):
+            raise ValueError("Checkpoint and run differ in --yaw-prior / --yaw-prior-file (the policy is a "
+                             "residual on that table); rerun with the same table.")
+        if float(metadata.get("wake_credit_scale", 1.0)) != self.wake_credit_scale:
+            raise ValueError("Checkpoint and run differ in --wake-credit-scale; rerun with the same value.")
+        if bool(metadata.get("ambient_wind_obs")) != self.ambient_wind_obs:
+            raise ValueError("Checkpoint and run differ in --ambient-wind-obs (actor and critic input sizes); "
+                             "rerun with the same setting.")
+        if metadata.get("feature_normalization") and "feature_normalization" not in expected:
+            raise ValueError("Checkpoint networks use feature normalization; rerun with --enable-feature-normalization.")
         if any(metadata.get(key) != value for key, value in expected.items()):
             raise ValueError("Incompatible checkpoint; format 6 requires matching agent count, layout, ratings and critic schema.")
         if not (directory / "critic.pt").is_file():

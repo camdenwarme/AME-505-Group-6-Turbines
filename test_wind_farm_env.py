@@ -34,16 +34,44 @@ class WindFarmEnvTests(unittest.TestCase):
             rates = np.array([[float(row[f"turbine{i}_applied_rate_deg_s"]) for i in range(2)]
                               for row in rows[1:]])
             yaw = np.array([[float(row[f"turbine{i}_yaw_deg"]) for i in range(2)] for row in rows])
-            self.assertTrue((np.abs(rates) <= 6 + 1e-9).all())
-            self.assertTrue(np.isclose(np.abs(rates), 6).any())
+            self.assertTrue((np.abs(rates) <= env.yaw_rate_limit + 1e-9).all())
+            self.assertTrue(np.isclose(np.abs(rates), env.yaw_rate_limit).any())
             self.assertLess(np.abs(yaw[-1]).max(), np.abs(yaw).max())
             fake = SimpleNamespace(dt=4.0, action_space=env.action_space)
             np.testing.assert_allclose(
-                wind_aligned_rates(fake, np.array([[8, 270, 40.0], [8, 270, -2.0]]))[:, 0], [6, -0.5])
+                wind_aligned_rates(fake, np.array([[8, 270, 40.0], [8, 270, -2.0]]))[:, 0],
+                [env.yaw_rate_limit, -0.5])
             with self.assertRaises(ValueError):
                 evaluate_episode(env, policies=[object(), object()], scenario=scenario, wind_aligned=True)
         finally:
             env.close()
+
+    def test_offset_actions_zero_matches_benchmark_and_targets_are_held(self):
+        from evaluate_wind_farm import evaluate_episode
+        scenario = WindScenario([0, 4, 20, 40], [8, 8, 8, 8], [270, 330, 300, 300], mode="direction")
+        rate_env = two_env(episode_length=10)
+        offset_env = two_env(episode_length=10, action_mode="offset", max_yaw_offset=25.0)
+        try:
+            self.assertEqual(offset_env.action_space[0].high[0], 25.0)
+            self.assertEqual(rate_env.action_space[0].high[0], rate_env.yaw_rate_limit)
+            reference = evaluate_episode(rate_env, scenario=scenario, wind_aligned=True)
+            zero = evaluate_episode(offset_env, scenario=scenario, wind_aligned=True)
+            self.assertAlmostEqual(zero["farm_energy_mwh"], reference["farm_energy_mwh"], places=9)
+            # Target 20 deg (and an out-of-range command clipped to 25): rates stay bounded.
+            offset_env.reset(scenario=scenario)
+            for _ in range(10):
+                obs, _, _, infos = offset_env.step(np.array([[20.0], [99.0]], np.float32))
+                self.assertTrue(all(abs(info["yaw_rate_deg_s"]) <= offset_env.yaw_rate_limit + 1e-9
+                                    for info in infos))
+            self.assertEqual(infos[1]["yaw_offset_target_deg"], 25.0)
+            # Upstream rotor holds its target; the downstream one also sees the wake-deflected inflow.
+            self.assertAlmostEqual(float(obs[0, 2]), 20.0, delta=0.5)
+            self.assertLess(abs(float(obs[1, 2]) - 25.0), 6.0)
+            with self.assertRaises(ValueError):
+                two_env(action_mode="offset", max_yaw_offset=95.0)
+        finally:
+            rate_env.close()
+            offset_env.close()
 
     def test_four_turbine_square_shapes_energy_and_metadata(self):
         env = WindFarmEnv(episode_length=2)
@@ -242,14 +270,15 @@ class WindFarmEnvTests(unittest.TestCase):
             env.close()
 
     def test_rate_saturation_full_rotation_zero_power_and_reset(self):
-        env = two_env(episode_length=16, wind_direction=359)
+        # Explicit 6 deg/s (24 deg per 4 s step) so 15 steps make a full turn.
+        env = two_env(episode_length=16, wind_direction=359, yaw_rate_limit=6.0)
         try:
             initial = env.reset()
             for step in range(16):
                 obs, _, _, info = env.step([[100], [-100]])
                 self.assertTrue(np.isfinite(obs).all())
                 for item in info:
-                    self.assertLessEqual(abs(item["yaw_rate_deg_s"]), 6.0)
+                    self.assertLessEqual(abs(item["yaw_rate_deg_s"]), env.yaw_rate_limit)
                 for i, turbine in enumerate(env.interface.wind_farm.turbines):
                     expected = (359 + (1 if i == 0 else -1) * 24 * (step + 1)) % 360
                     self.assertAlmostEqual(turbine.get_yaw_orientation(), expected)
@@ -269,7 +298,8 @@ class WindFarmEnvTests(unittest.TestCase):
             env.close()
 
     def test_exact_sideways_angles_and_one_turbine_still_generating(self):
-        env = two_env(episode_length=4, dt=15.0)
+        # Explicit 6 deg/s: 90 degrees per 15 s step.
+        env = two_env(episode_length=4, dt=15.0, yaw_rate_limit=6.0)
         try:
             env.reset()
             for step in range(4):

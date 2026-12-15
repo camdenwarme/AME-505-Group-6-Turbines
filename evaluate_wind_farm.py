@@ -10,7 +10,7 @@ import torch
 # Benchmark ported from Jack Brower's mappo_4_turbines_jack commit e8bf437:
 # every turbine turns to face its measured local inflow. Unlike that ideal
 # controller (instant re-heading), this one is limited to the actuator's yaw
-# rate bounds (the action space, [-6, 6] deg/s), like the learned actors.
+# rate limit (env.yaw_rate_limit, default 3 deg/s), like the learned actors.
 WIND_ALIGNED_POLICY = "wind_aligned"
 
 
@@ -19,14 +19,22 @@ def wind_aligned_rates(env, obs):
 
     obs[:, 2] is the wind-relative yaw (local wind-from direction minus rotor
     heading, wrapped to [-180, 180)), so yaw / dt would close the error in one
-    step. Positive rates increase the heading. Rates are clipped to each
-    turbine's action-space bounds.
+    step. Positive rates increase the heading. Rates are clipped to the
+    environment's yaw_rate_limit (and each turbine's action-space bounds).
     """
     actions = np.zeros((len(env.action_space), 1), dtype=np.float32)
     actions[:, 0] = np.asarray(obs)[:, 2] / env.dt
+    limit = getattr(env, "yaw_rate_limit", np.inf)
     for i, space in enumerate(env.action_space):
-        actions[i] = np.clip(actions[i], space.low, space.high)
+        actions[i] = np.clip(actions[i], np.maximum(space.low, -limit), np.minimum(space.high, limit))
     return actions
+
+
+def evaluation_scenarios(env, count):
+    """--eval-scenarios: the fixed evaluation scenarios, episode_id 0..count-1 (0 = the original)."""
+    if int(count) != count or count < 1:
+        raise ValueError("The number of evaluation scenarios must be a positive integer.")
+    return [env.make_scenario(episode_id=k) for k in range(int(count))]
 
 
 def scenario_metadata(env):
@@ -113,7 +121,10 @@ def evaluate_episode(env, policies=None, *, scenario=None, trajectory_path=None,
         snapshots = [evaluation_snapshot(env, obs, 0, np.zeros(count))] if trajectory_path else []
         for tick in range(1, env.episode_length + 1):
             if policies is None:
-                if wind_aligned or mode != "off":
+                if getattr(env, "action_mode", "rate") == "offset" and (wind_aligned or mode != "off"):
+                    # Offset actions: a zero target misalignment is the same saturated tracker.
+                    actions = np.zeros((count, 1), dtype=np.float32)
+                elif wind_aligned or mode != "off":
                     actions = wind_aligned_rates(env, obs)
                 else:
                     actions = np.zeros((count, 1), dtype=np.float32)

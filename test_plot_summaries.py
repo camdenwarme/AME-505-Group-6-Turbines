@@ -76,7 +76,7 @@ class PlotSummaryTests(unittest.TestCase):
                 dict(episode=0, policy="wind_aligned", farm_energy_mwh=11, team_return=110),
                 dict(episode=0, policy="greedy", farm_energy_mwh=9, team_return=90),
             ])
-            label = "Wind-aligned benchmark (±6°/s)"
+            label = "Wind-aligned benchmark (rate-limited)"
             energy = _capture_plot(lambda: plot_training_energy(root))
             reward = _capture_plot(lambda: plot_reward_summary(root))
             self.assertEqual(energy["lines"][label][1], [11.0, 11.0])

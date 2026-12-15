@@ -17,7 +17,7 @@ BASELINE_COLOR = "#52514e"      # aligned / yaw-tracking reference (dashed)
 # same neutral family as the baseline, told apart by its dash-dot line style.
 WIND_ALIGNED_COLOR = "#8a8984"
 WIND_ALIGNED_STYLE = dict(color=WIND_ALIGNED_COLOR, linestyle=(0, (6, 2, 1, 2)), linewidth=1.4,
-                          label="Wind-aligned benchmark (±6°/s)")
+                          label="Wind-aligned benchmark (rate-limited)")
 TEXT_SECONDARY = "#52514e"
 ZERO_LINE_COLOR = "#c3c2b7"
 

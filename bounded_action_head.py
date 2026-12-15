@@ -32,6 +32,9 @@ class TanhBoundedActionHead(nn.Module):
         # Bounds are part of the environment, not learned checkpoint state.
         self.register_buffer("center", (high + low) / 2, persistent=False)
         self.register_buffer("scale", (high - low) / 2, persistent=False)
+        # --exploration-hold: when set (training rollouts only), stochastic actions
+        # use this standard-normal draw [batch, act_dim] instead of a fresh one.
+        self.held_noise = None
 
     @staticmethod
     def _log_jacobian(scaled_latent):
@@ -54,7 +57,12 @@ class TanhBoundedActionHead(nn.Module):
     def forward(self, x, available_actions=None, deterministic=False):
         del available_actions
         distribution = self.action_out(x)
-        latent = distribution.mean if deterministic else distribution.sample()
+        if deterministic:
+            latent = distribution.mean
+        elif self.held_noise is not None:
+            latent = distribution.mean + distribution.stddev * self.held_noise
+        else:
+            latent = distribution.sample()
         action = self._transform(latent)
         return action, self._log_prob(distribution, action)
 
