@@ -150,18 +150,13 @@ degrees, its own wind-relative yaw in degrees]`. Yaw is `wind direction - rotor
 heading`, wrapped to `[-180, 180)`, so turbines aligned with local inflow observe
 zero yaw. For fixed local wind direction, positive heading-rate commands decrease
 this yaw. The actor sees the actual yaw, including
-backward-facing angles, rather than the substitute angle used by FLORIS. No power,
-position, turbine identity, or other turbine's information is included. The FLORIS
-adapter now returns rotor-area-averaged horizontal velocity components including
-modeled transverse flow. Components are averaged linearly on the rotor grid (with
-cubature weights when configured), kept in original turbine order, and rotated
-from the wind-aligned FLORIS frame into world coordinates. The observation speed
-is the magnitude of this mean horizontal vector; direction is its meteorological
-wind-from angle. Yaw is relative to that local direction, not ambient direction.
-This is modeled engineering-wake inflow, not blade-resolved CFD; vertical flow
-does not enter yaw. FLORIS's power calculation retains its own cubic-mean speed
-and aerodynamic yaw conventions. Wake-history propagation still uses ambient
-velocity. Retrain policies learned with the previous ambient-direction inputs.
+backward-facing angles, rather than the substitute angle used by FLORIS. At each
+tick FLORIS samples one point 5 m from the hub along the turbine's current
+heading, at hub height. The sample moves with yaw. Observation speed is the
+magnitude of the sampled horizontal wind vector, including modeled transverse
+flow. Observation direction is the meteorological wind-from angle of that vector.
+The wind-aligned benchmark uses the same point sample. FLORIS uses its rotor grid
+for power, and wake-history propagation uses ambient velocity.
 
 Each action is a yaw/heading rate in degrees per second. The Gaussian policy
 head passes its sample through a scaled `tanh`, bounding its output to [-6, 6].
@@ -191,7 +186,7 @@ For each turbine and timestep, the individual value estimate starts from an
 analytic aligned reference and adds the discounted remaining-step count times a
 learned per-step residual from that turbine's individual critic. The analytic
 reference reads the installed FLORIS turbine
-power curve and evaluates it at that turbine's current local wind speed. It
+power curve and evaluates it at that turbine's current rotor-averaged wind speed. It
 divides the interpolated aligned power by 10 MW and multiplies by the discounted
 number of steps remaining. The curve is the same for all turbines, but their
 reference values can differ because their local wind speeds differ in a wake.
@@ -244,16 +239,19 @@ Override these settings with `--lr`, `--critic_lr`, and `--ppo_epoch`.
 Yaw now lets an actor distinguish aligned and misaligned rotor orientations.
 The full wake history remains hidden, so observations are still partial. Independent
 actors let the turbines learn distinct roles without adding identity to
-their observations. Input LayerNorm remains disabled to preserve the independent
-speed and angle measurements; hidden layers still use LayerNorm. The centralized
-critic receives `9*N+1` inputs: every actor observation with speed/10,
-direction/360, and yaw/180, the fraction
+their observations. Before the actor network, speed is divided by 10, the
+local wind-from bearing by 360, and signed wind-relative yaw by 90. Logs and
+evaluation controllers use the measurements in m/s and degrees. Input LayerNorm
+remains disabled, and hidden layers use LayerNorm. The centralized
+critic receives `64*N+1` inputs: the same three scaled features from each
+turbine's rotor-averaged wind, the fraction
 of the episode remaining, every current turbine power divided by rated power, and
-five historical yaw samples for each turbine at lags 5, 10, 20, 30 and 40
-steps. History angles are wrapped and scaled to [-1, 1]; when a lag exceeds the
-available OFF state chain, the oldest available state is used. These samples are
-useful wake context, not the full simulator state. The default N=4 gives 37
-inputs, with the remaining-time feature at index 12. `WindFarmEnv` exposes
+20 snapshots of each turbine's rotor-averaged wind speed, wind-from direction,
+and wind-relative yaw at lags of 5, 10, 15, …, 100 simulation steps. The snapshots
+use the same input divisors as the current wind features and are ordered by
+turbine, then by lag. Lags that precede episode start use the initial measurement.
+The default N=4 gives 257 inputs, with the remaining-time feature at index 12.
+`WindFarmEnv` exposes
 `remaining_time_index=3*N`, and the runner passes that index to the horizon
 wrapper rather than assuming the former two-turbine index 6. The critic estimates expected
 remaining team reward under the current policy and its training targets; it is
@@ -267,8 +265,9 @@ disabled and rejected for this integration.
 
 Start a new training run after this change. Older checkpoints have incompatible
 critic inputs, action distributions, or individual-value architecture and are
-rejected. Current checkpoints use format 6 in `checkpoint_metadata.json`, checking
-agent count, layout, rating, observation shape, and remaining-time index.
+rejected. Current checkpoints use format 8 in `checkpoint_metadata.json`, checking
+wind input divisors, agent count, layout, rating, history lags, observation shape,
+and remaining-time index.
 
 Implementation hooks:
 

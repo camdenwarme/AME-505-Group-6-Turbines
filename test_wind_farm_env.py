@@ -5,6 +5,7 @@ import tempfile
 import unittest
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 
@@ -24,7 +25,7 @@ class WindFarmEnvTests(unittest.TestCase):
             obs = env.reset()
             self.assertEqual(env.num_agents, 4)
             self.assertEqual(env.remaining_time_index, 12)
-            self.assertEqual(env.share_observation_space[0].shape, (37,))
+            self.assertEqual(env.share_observation_space[0].shape, (257,))
             self.assertEqual(obs.shape, (4, 3))
             positions = np.array([t.base_location[:2] for t in env.interface.wind_farm.turbines])
             np.testing.assert_allclose(positions, [[0, 0], [0, 990], [990, 0], [990, 990]])
@@ -53,6 +54,7 @@ class WindFarmEnvTests(unittest.TestCase):
         env = two_env(episode_length=3)
         try:
             initial = env.reset(scenario=scenario)
+            initial_central = env.get_centralized_obs()
             headings = np.array([t.get_yaw_orientation() for t in env.interface.wind_farm.turbines])
             np.testing.assert_allclose(headings, [359, 359])
             self.assertEqual(env.wind_direction, 359)
@@ -72,6 +74,7 @@ class WindFarmEnvTests(unittest.TestCase):
                     self.assertAlmostEqual(ambient[1, 1], 359 + (tick - 1) * 2)
                 self.assertTrue(np.isfinite(obs).all())
             np.testing.assert_allclose(env.reset(scenario=scenario.to_dict()), initial)
+            np.testing.assert_allclose(env.get_centralized_obs(), initial_central)
             self.assertEqual(env.wind_scenario.scenario_id, scenario.scenario_id)
         finally:
             env.close()
@@ -167,7 +170,7 @@ class WindFarmEnvTests(unittest.TestCase):
         env = two_env(episode_length=4, wind_speed=8.0)
         env._iterator = object()
         env._steps = 0
-        env._obs = np.array([[8.0, 270.0, 0.0], [6.0, 270.0, 0.0]], np.float32)
+        env._rotor_obs = np.array([[8.0, 270.0, 0.0], [6.0, 270.0, 0.0]], np.float32)
         # FLORIS's IEA-10MW table reports 4.44026484 MW and 1.85502326 MW.
         rates = np.array([4.44026484, 1.85502326]) / 10.0
         np.testing.assert_allclose(env.get_individual_baseline_values(1.0), 4 * rates, rtol=1e-6)
@@ -175,7 +178,7 @@ class WindFarmEnvTests(unittest.TestCase):
                                    (1 + 0.5 + 0.25 + 0.125) * rates, rtol=1e-6)
         env._steps = 3
         np.testing.assert_allclose(env.get_individual_baseline_values(1.0), rates, rtol=1e-6)
-        env._obs[:, 0] = [10.0, 8.0]  # changing wind changes each reference
+        env._rotor_obs[:, 0] = [10.0, 8.0]  # changing wind changes each reference
         changed = env.get_individual_baseline_values(1.0)
         self.assertGreater(changed[0], rates[0])
         self.assertGreater(changed[1], rates[1])
@@ -192,9 +195,12 @@ class WindFarmEnvTests(unittest.TestCase):
             obs = env.reset()
             self.assertEqual(obs.shape, (2, 3))
             np.testing.assert_allclose(obs[:, 2], obs[:, 1].astype(float) - 270, atol=3e-5)
-            self.assertEqual(env.share_observation_space[0].shape, (19,))
+            self.assertEqual(env.share_observation_space[0].shape, (129,))
             initial_central = env.get_centralized_obs()
-            np.testing.assert_allclose(initial_central[:6], (obs / [10, 360, 180]).reshape(-1), atol=1e-7)
+            rotor_features = (env._rotor_obs / [10, 360, 90]).reshape(-1)
+            np.testing.assert_allclose(initial_central[:6], rotor_features, atol=1e-7)
+            np.testing.assert_allclose(initial_central[9:].reshape(2, 20, 3),
+                                       np.repeat(rotor_features.reshape(2, 1, 3), 20, axis=1))
             self.assertEqual(initial_central[6], 1.0)
             self.assertTrue(env.share_observation_space[0].contains(initial_central))
             self.assertLess(obs[1, 0], obs[0, 0])  # downstream wake is observed
@@ -308,35 +314,58 @@ class WindFarmEnvTests(unittest.TestCase):
         grid.cubature_weights = np.array([0.75, 0.25])
         np.testing.assert_allclose(wake.get_rotor_velocities_world()[0], [[8, 2], [4, -2]])
 
-    def test_observation_yaw_uses_local_velocity_not_ambient_direction(self):
+    def test_actor_observation_uses_single_point_velocity(self):
         import pandas as pd
         env = WindFarmEnv.__new__(WindFarmEnv)
         env.num_agents = env.num_agent = 2
         env.controller = None
         turbines = [SimpleNamespace(get_yaw_orientation=lambda: 270.0) for _ in range(2)]
         env.interface = SimpleNamespace(wind_farm=SimpleNamespace(turbines=turbines))
-        env._iterator = iter([(pd.DataFrame({"Power_FLORIS": [1.0, 2.0]}), None,
-                               np.array([[8.0, 0.0], [4.0, 1.0]]))])
+        measurements = pd.DataFrame({"Power_FLORIS": [1.0, 2.0],
+                                     "u_sensor_world_FLORIS": [8.0, 4.0],
+                                     "v_sensor_world_FLORIS": [0.0, 1.0]})
+        env._iterator = iter([(measurements, None, np.array([[7.0, 0.0], [5.0, 0.0]]))])
         obs, _ = env._measure()
         np.testing.assert_allclose(obs[0], [8, 270, 0])
         direction = 270 - np.degrees(np.arctan2(1, 4))
         np.testing.assert_allclose(obs[1], [np.sqrt(17), direction, direction - 270], atol=2e-5)
+        np.testing.assert_allclose(env._rotor_obs, [[7, 270, 0], [5, 270, 0]])
 
-    def test_critic_observation_includes_time_power_and_yaw_history(self):
-        env = two_env(episode_length=10)
+    def test_wind_sensor_follows_rotor_heading_at_hub_height(self):
+        env = two_env(episode_length=1, dt=15)
+        try:
+            env.reset()
+            sim = env.interface.off_sim
+            wake = sim.wake_solver.floris_wake
+            with patch.object(wake, "sample_horizontal_velocity_world",
+                              wraps=wake.sample_horizontal_velocity_world) as sample:
+                env.step([[6], [0]])
+            self.assertEqual(sample.call_count, 2)
+            hubs = np.array([turbine.get_rotor_pos() for turbine in sim.wind_farm.turbines])
+            points = np.array([call.args[0] for call in sample.call_args_list])
+            # The first rotor turns from west to north. The second holds west.
+            np.testing.assert_allclose(points - hubs, [[0, 5, 0], [-5, 0, 0]], atol=1e-12)
+        finally:
+            env.close()
+
+    def test_critic_observation_includes_time_power_and_rotor_state_history(self):
+        env = two_env(episode_length=150, dt=3)
         env._iterator = iter(())  # get_centralized_obs only checks an active episode
-        env._steps = 3
-        env._obs = np.array([[8, 270, 3], [6, 268, -2]], dtype=np.float32)
+        env._steps = 120
         env._turbine_power = np.array([8e6, 4e6])
-        histories = [np.arange(41, dtype=float), np.full(3, 270.0)]
-        turbines = [SimpleNamespace(turbine_states=SimpleNamespace(get_all_yaw=lambda h=h: h))
-                    for h in histories]
-        env.interface = SimpleNamespace(wind_farm=SimpleNamespace(turbines=turbines))
+        for tick in range(env._steps + 1):
+            env._rotor_obs = np.array([[tick / 10, 250 + tick / 2, tick - 90],
+                                       [tick / 20, 270 - tick / 2, 90 - tick]], dtype=np.float32)
+            env._rotor_history.append(env._rotor_obs)
+        self.assertEqual(len(env._rotor_history), 101)
         central = env.get_centralized_obs()
-        np.testing.assert_allclose(central[:6], (env._obs / [10, 360, 180]).flatten(), atol=1e-7)
-        np.testing.assert_allclose(central[6:9], [0.7, 0.8, 0.4])
-        np.testing.assert_allclose(central[9:14], np.array([5, 10, 20, 30, 40]) / 180)
-        np.testing.assert_allclose(central[14:], np.full(5, -0.5))
+        np.testing.assert_allclose(central[:6], (env._rotor_obs / [10, 360, 90]).flatten(), atol=1e-7)
+        np.testing.assert_allclose(central[6:9], [0.2, 0.8, 0.4])
+        ticks = np.arange(115, 19, -5)
+        first = np.column_stack((ticks / 10, 250 + ticks / 2, ticks - 90))
+        second = np.column_stack((ticks / 20, 270 - ticks / 2, 90 - ticks))
+        np.testing.assert_allclose(central[9:].reshape(2, 20, 3),
+                                   np.stack((first, second)) / [10, 360, 90])
         self.assertTrue(env.share_observation_space[0].contains(central))
 
     def test_yawed_wake_changes_downstream_observed_direction_after_travel(self):

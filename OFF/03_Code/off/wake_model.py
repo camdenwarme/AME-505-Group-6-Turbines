@@ -507,9 +507,22 @@ class Floris4Wake(WakeModel):
         method = "simple-mean" if weights is None else "simple-cubature"
         u = average_velocity(flow.u, method=method, cubature_weights=weights)
         v = average_velocity(flow.v, method=method, cubature_weights=weights)
-        angle = np.deg2rad(270.0 - np.asarray(flow.wind_directions))[:, None]
+        return self._horizontal_velocity_world(u, v)
+
+    def _horizontal_velocity_world(self, u, v):
+        directions = self.fmodel.core.flow_field.wind_directions
+        angle = np.deg2rad(270.0 - np.asarray(directions))[:, None]
         cosine, sine = np.cos(angle), np.sin(angle)
         return np.stack((cosine * u - sine * v, sine * u + cosine * v), axis=-1)
+
+    def sample_horizontal_velocity_world(self, point):
+        """Sample one point in the current temporary farm, in world coordinates."""
+        x, y, z = point
+        u = self.fmodel.sample_flow_at_points([x], [y], [z])
+        # FLORIS returns streamwise speed and stores the transverse result on
+        # its flow field. Read both from this same point solve.
+        v = self.fmodel.core.flow_field.v_sorted[:, :, 0, 0]
+        return self._horizontal_velocity_world(u, v)[0, 0]
 
     def get_measurements_i_t(self, i_t: int) -> tuple:
         """

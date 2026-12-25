@@ -62,7 +62,7 @@ class _FourFarm:
     total_rated_power_w = 40e6
     layout_d = np.array([[0, 0, 0], [0, 5, 0], [5, 0, 0], [5, 5, 0]], float)
     observation_space = [spaces.Box(-np.inf, np.inf, (3,), np.float32) for _ in range(4)]
-    share_observation_space = [spaces.Box(-np.inf, np.inf, (37,), np.float32) for _ in range(4)]
+    share_observation_space = [spaces.Box(-np.inf, np.inf, (257,), np.float32) for _ in range(4)]
     action_space = [spaces.Box(-6, 6, (1,), np.float32) for _ in range(4)]
 
     def __init__(self):
@@ -80,9 +80,9 @@ class _FourFarm:
         return self._obs()
 
     def get_centralized_obs(self):
-        return np.concatenate(((self._obs() / [10, 360, 180]).reshape(-1),
+        return np.concatenate(((self._obs() / [10, 360, 90]).reshape(-1),
                                [1 - self.t / 4], [.15, .27, .31, .43],
-                               np.zeros(20))).astype(np.float32)
+                               np.zeros(240))).astype(np.float32)
 
     def get_individual_baseline_values(self, gamma):
         return np.array([.1, .2, .3, .4], np.float32) * sum(gamma ** n for n in range(4 - self.t))
@@ -128,12 +128,17 @@ class SharedCriticTests(unittest.TestCase):
                 runner.warmup()
                 completed_id = envs.envs[0].wind_scenario.scenario_id
                 self.assertEqual(runner.remaining_time_index, 12)
-                self.assertEqual(runner.buffer[0].share_obs.shape[-1], 37)
+                self.assertEqual(runner.buffer[0].share_obs.shape[-1], 257)
                 self.assertEqual(len({id(p.actor) for p in runner.policy}), 4)
                 self.assertEqual(len({id(c) for c in runner.individual_critics}), 4)
                 self.assertTrue(all(p.critic is runner.critic for p in runner.policy))
                 for tick in range(4):
-                    values, actions, log_probs, states, critic_states, commands = runner.collect(tick)
+                    actor_mlp = runner.policy[0].actor.base.mlp
+                    with patch.object(actor_mlp, "forward", wraps=actor_mlp.forward) as forward:
+                        values, actions, log_probs, states, critic_states, commands = runner.collect(tick)
+                    (model_input,) = forward.call_args.args
+                    torch.testing.assert_close(model_input,
+                                               torch.tensor([[.8, (270 + tick) / 360, tick / 90]]))
                     self.assertEqual(actions.shape, (1, 4, 1))
                     self.assertTrue(np.all(np.abs(actions) < 6))
                     obs, rewards, dones, infos = envs.step(commands)
@@ -182,13 +187,17 @@ class SharedCriticTests(unittest.TestCase):
                 runner.model_dir = models
                 metadata_path = models / "checkpoint_metadata.json"
                 metadata = json.loads(metadata_path.read_text())
-                self.assertEqual(metadata["format_version"], 6)
+                self.assertEqual(metadata["format_version"], 8)
+                self.assertEqual(metadata["wind_input_divisors"], [10, 360, 90])
                 self.assertEqual(metadata["num_agents"], 4)
                 self.assertEqual(metadata["remaining_time_index"], 12)
                 self.assertEqual(metadata["total_rated_power_w"], 40e6)
-                self.assertEqual(metadata["critic_observation_shape"], [37])
+                self.assertEqual(metadata["critic_observation_shape"], [257])
+                self.assertEqual(metadata["critic_history_lags_steps"], list(range(5, 101, 5)))
                 runner.restore()
-                for key, bad in (("num_agents", 2), ("layout_d", [[0, 0, 0]] * 4)):
+                for key, bad in (("num_agents", 2), ("layout_d", [[0, 0, 0]] * 4),
+                                 ("wind_input_divisors", [10, 180, 90]),
+                                 ("critic_history_lags_steps", [5, 10])):
                     changed = {**metadata, key: bad}
                     metadata_path.write_text(json.dumps(changed))
                     with self.assertRaisesRegex(ValueError, "Incompatible checkpoint"):

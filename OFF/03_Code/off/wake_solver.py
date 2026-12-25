@@ -582,6 +582,7 @@ class TWFSolver(WakeSolver):
         super(TWFSolver, self).__init__(settings_sol, settings_vis)
         lg.info('FLORIDyn TWF solver created.')
         self._visualization_wake = None
+        self.wind_sensor_offset_m = None
 
         if settings_sol["wake_model"].startswith("FLORIS"):
             self.floris_wake = wm.Floris4Wake(settings_wke, np.array([]), np.array([]), np.array([]))
@@ -735,6 +736,16 @@ class TWFSolver(WakeSolver):
         else:
             # Preserve the existing interface for other wake-model backends.
             [u_eff, v_eff] = ot.ot_abs2uv(ueff, twf_a_states[i_t_tmp].get_turbine_wind_dir())
+
+        if self.wind_sensor_offset_m is not None:
+            heading = np.deg2rad(wind_farm.turbines[i_t].get_yaw_orientation())
+            forward = np.array([np.sin(heading), np.cos(heading), 0.0])
+            point = rotor_center_i_t + self.wind_sensor_offset_m * forward
+            # The point solve writes to FLORIS's flow field. Run it after
+            # reading rotor power and velocity, before configuring the next farm.
+            u_sensor, v_sensor = self.floris_wake.sample_horizontal_velocity_world(point)
+            m["u_sensor_world_FLORIS"] = u_sensor
+            m["v_sensor_world_FLORIS"] = v_sensor
         
         return np.array([u_eff, v_eff]), m
 

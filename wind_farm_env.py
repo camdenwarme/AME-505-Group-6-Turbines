@@ -1,11 +1,13 @@
 """Configurable multi-turbine, closed-loop OFF environment for light_mappo.
 
-Actors observe [local wind speed (m/s), local direction (meteorological
-degrees), wind-relative yaw (degrees in [-180, 180))]. Actions are heading
+The environment returns [local wind speed (m/s), local direction (meteorological
+degrees), wind-relative yaw (degrees in [-180, 180))] from one hub-height
+sample 5 m along the rotor heading. Actions are heading
 rates in deg/s, clipped to [-6, 6].
 Positive rates increase absolute heading, matching FDynSim's convention.
 """
 
+from collections import deque
 from contextlib import contextmanager, redirect_stdout
 from importlib import resources
 import io
@@ -24,6 +26,9 @@ from wind_profiles import WindProfileConfig, WindScenario, make_wind_scenario
 
 
 MAX_YAW_RATE_DEG_S = 6.0
+WIND_SENSOR_OFFSET_M = 5.0
+WIND_INPUT_DIVISORS = (10.0, 360.0, 90.0)  # Speed, wind direction, relative yaw.
+CRITIC_HISTORY_LAGS_STEPS = tuple(range(5, 101, 5))
 
 
 def _wind_from_direction(velocity):
@@ -32,6 +37,13 @@ def _wind_from_direction(velocity):
 
 def _wrap_yaw(angle):
     return (angle + 180) % 360 - 180
+
+
+def _wind_observation(velocity, headings):
+    speed = np.linalg.norm(velocity, axis=1)
+    direction = _wind_from_direction(velocity)
+    yaw = _wrap_yaw(direction - headings)
+    return np.column_stack((speed, direction, yaw)).astype(np.float32)
 
 
 class _YawRateController:
@@ -71,10 +83,6 @@ class WindAlignedPolicy(_YawRateController):
 
 class WindFarmEnv:
     default_layout_d = ((0.0, 0.0), (0.0, 5.0), (5.0, 0.0), (5.0, 5.0))
-    # OFF keeps a chain of previous turbine states used to construct wakes.
-    # Fixed lag samples give the centralized critic some wake context without
-    # exposing the changing-length simulator chain to the decentralized actors.
-    critic_yaw_history_lags = (5, 10, 20, 30, 40)
     turbine_rated_power_w = 10e6
 
     def __init__(self, episode_length=200, dt=4.0, wind_speed=8.0,
@@ -118,7 +126,9 @@ class WindFarmEnv:
         self.observation_space = [
             spaces.Box(np.array([0, 0, -180], np.float32),
                        np.array([np.inf, 360, 180], np.float32)) for _ in range(self.num_agents)]
-        central_size = self.num_agents * (4 + len(self.critic_yaw_history_lags)) + 1
+        history_steps = min(self.episode_length, CRITIC_HISTORY_LAGS_STEPS[-1])
+        self._rotor_history = deque(maxlen=history_steps + 1)
+        central_size = self.num_agents * (4 + 3 * len(CRITIC_HISTORY_LAGS_STEPS)) + 1
         self.share_observation_space = [spaces.Box(-np.inf, np.inf, (central_size,),
                                                     dtype=np.float32) for _ in range(self.num_agents)]
         self._iterator = self._temporary = self.interface = None
@@ -221,6 +231,7 @@ class WindFarmEnv:
                 self.interface = OFFInterface()
                 self.interface.init_simulation_by_path(case)
                 sim = self.interface.off_sim
+                sim.wake_solver.wind_sensor_offset_m = WIND_SENSOR_OFFSET_M
                 # Start aligned, including the full historical wake state chain.
                 for turbine in sim.wind_farm.turbines:
                     turbine.set_yaw(self.wind_direction, 0.0)
@@ -235,8 +246,8 @@ class WindFarmEnv:
                 self._steps, self.energy_j = 0, 0.0
                 self.turbine_energy_j = np.zeros(self.num_agents, dtype=float)
                 obs, self._power = self._measure()
+                self._rotor_history.append(self._rotor_obs)
                 self._previous_turbine_power = self._turbine_power.copy()
-                self._obs = obs.copy()
             return obs
         except BaseException:
             self._handlers = [h for h in logger.handlers if h not in previous_handlers]
@@ -247,7 +258,7 @@ class WindFarmEnv:
                 self._handlers = [h for h in logger.handlers if h not in previous_handlers]
 
     def _measure(self):
-        measurements, _, velocity = next(self._iterator)
+        measurements, _, rotor_velocity = next(self._iterator)
         latest = measurements.tail(self.num_agents)
         if "t_idx" in latest.columns:
             latest = latest.sort_values("t_idx")
@@ -255,20 +266,17 @@ class WindFarmEnv:
                 raise RuntimeError("OFF must provide exactly one current measurement per turbine.")
         self._turbine_power = latest["Power_FLORIS"].to_numpy(dtype=float)
         power = float(np.sum(self._turbine_power))
-        speed = np.linalg.norm(velocity, axis=1)
-        direction = _wind_from_direction(velocity)
         turbines = self.interface.wind_farm.turbines
         headings = np.array([t.get_yaw_orientation() for t in turbines])
-        # OFF convention: yaw = LOCAL wind-from direction minus rotor heading.
-        # FLORIS supplies a rotor-averaged world-coordinate vector, including
-        # lateral flow, not a vector reconstructed from ambient direction.
-        yaw = _wrap_yaw(direction - headings)
-        obs = np.column_stack((speed, direction, yaw)).astype(np.float32)
+        sensor_velocity = latest[["u_sensor_world_FLORIS", "v_sensor_world_FLORIS"]].to_numpy(dtype=float)
+        obs = _wind_observation(sensor_velocity, headings)
+        self._rotor_obs = _wind_observation(rotor_velocity, headings)
         if (self._turbine_power.shape != (self.num_agents,) or obs.shape != (self.num_agents, 3)
-                or not np.isfinite(obs).all() or not np.isfinite(power)):
+                or not np.isfinite(obs).all() or not np.isfinite(self._rotor_obs).all()
+                or not np.isfinite(power)):
             raise RuntimeError("OFF produced invalid local wind or FLORIS power.")
         if isinstance(self.controller, WindAlignedPolicy):
-            self.controller.track_inflow(direction)
+            self.controller.track_inflow(_wind_from_direction(sensor_velocity))
         return obs, power
 
     def sample_wake_deficit(self, x, y):
@@ -279,36 +287,25 @@ class WindFarmEnv:
             return sim.wake_solver.sample_wake_deficit(sim.wind_farm, x, y, height)
 
     def get_centralized_obs(self):
-        """Critic information at the current measurement, including time left.
-
-        Local features are scaled as speed/10 m/s, direction/360 degrees and
-        yaw/180 degrees to give the time feature a useful numerical scale.
-        The yaw history is a compact sample of OFF's wake-producing turbine
-        state chain, not a complete representation of the simulated wake. Values
-        are wrapped and scaled to [-1, 1]; lags past the available chain use
-        its oldest state. The actor observation remains local and unchanged.
-        """
+        """Current farm state followed by scaled per-turbine rotor wind history."""
         if self._iterator is None:
             raise RuntimeError("Call reset() before requesting critic observations.")
-        history = []
-        for turbine in self.interface.wind_farm.turbines:
-            yaw = np.asarray(turbine.turbine_states.get_all_yaw(), dtype=float)
-            if yaw.size == 0:
-                raise RuntimeError("OFF did not provide turbine yaw history.")
-            for lag in self.critic_yaw_history_lags:
-                angle = yaw[min(lag, len(yaw) - 1)]
-                history.append(((angle + 180.0) % 360.0 - 180.0) / 180.0)
-        scaled_obs = self._obs / np.array([10.0, 360.0, 180.0])
+        # Before time zero, use the first measurement in this episode.
+        oldest_lag = len(self._rotor_history) - 1
+        history = np.stack([self._rotor_history[-1 - min(lag, oldest_lag)]
+                            for lag in CRITIC_HISTORY_LAGS_STEPS], axis=1)
+        history = history / WIND_INPUT_DIVISORS
+        scaled_obs = self._rotor_obs / WIND_INPUT_DIVISORS
         return np.concatenate((scaled_obs.reshape(-1),
                                [1.0 - self._steps / self.episode_length],
                                self._turbine_power / self.turbine_rated_power_w,
-                               history)).astype(np.float32)
+                               history.reshape(-1))).astype(np.float32)
 
     def get_individual_baseline_values(self, gamma):
         """Approximate each aligned turbine's remaining normalized return.
 
         Evaluate the installed FLORIS turbine power curve at each turbine's
-        *current local* wind speed and multiply by the discounted number of
+        current rotor-averaged wind speed and multiply by the discounted number of
         remaining steps. This uses no additional simulation. The current wake
         could itself depend on prior actions, so this is a state-dependent
         reference, not the exact outcome of an aligned farm counterfactual.
@@ -321,7 +318,7 @@ class WindFarmEnv:
         discount_sum = (float(remaining_steps) if gamma == 1.0 else
                         float(-np.expm1(remaining_steps * np.log(gamma)) / (1.0 - gamma))
                         if gamma > 0.0 else float(remaining_steps > 0))
-        aligned_power_w = np.interp(self._obs[:, 0], self._aligned_curve_speeds,
+        aligned_power_w = np.interp(self._rotor_obs[:, 0], self._aligned_curve_speeds,
                                     self._aligned_curve_power_w, left=0.0, right=0.0)
         return (aligned_power_w / self.turbine_rated_power_w * discount_sum).astype(np.float32)
 
@@ -345,10 +342,10 @@ class WindFarmEnv:
         interval_energy = float(turbine_interval_energy.sum())
         self._power = power
         self._previous_turbine_power = self._turbine_power.copy()
-        self._obs = obs.copy()
         self.energy_j += interval_energy
         self.turbine_energy_j += turbine_interval_energy
         self._steps += 1
+        self._rotor_history.append(self._rotor_obs)
         # Each actor receives its turbine's interval energy / (10 MW * dt).
         # Team reward is farm energy / (sum of turbine ratings * dt).
         rewards = (turbine_interval_energy / (self.turbine_rated_power_w * self.dt)).astype(np.float32).reshape(self.num_agents, 1)
@@ -374,6 +371,7 @@ class WindFarmEnv:
         return obs, rewards, np.full(self.num_agents, done, dtype=bool), infos
 
     def close(self):
+        self._rotor_history.clear()
         if self._iterator is not None:
             self._iterator.close()
             self._iterator = None

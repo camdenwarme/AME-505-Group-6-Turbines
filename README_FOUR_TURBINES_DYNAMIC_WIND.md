@@ -3,7 +3,7 @@
 Implementation record: **2026-11-14**. This document describes the implemented
 square-farm and dynamic-wind changes, their interfaces, validation, and limits.
 The adjacent `light_mappo` checkout and the bundled OFF source are unchanged by
-this batch. New runs use checkpoint format 6 and should start from fresh models.
+this batch. New runs use checkpoint format 8 and should start from fresh models.
 
 ## 1. Resulting farm and learning architecture
 
@@ -25,6 +25,8 @@ number of distinct finite `[x,y]` or `[x,y,z]` rows, in rotor diameters.
 There are four independent actors, four individual value models, and one shared
 farm critic. Actors retain three local inputs: speed in m/s, meteorological
 wind-from direction in degrees, and local wind-relative yaw in [-180,180).
+FLORIS samples these at a single hub-height point 5 m along each rotor's heading.
+The actor network divides these inputs by 10, 360, and 90, respectively.
 Each actor retains the corrected tanh-squashed Gaussian yaw-rate head, bounded
 to [-6,6] deg/s. The defaults use Adam learning rates 0.00035 and
 1 PPO epoch, using each episode's data for one training pass. These are starting
@@ -32,14 +34,16 @@ settings, not a demonstrated optimum for the expanded farm or randomized wind.
 
 ### Critic state and targets
 
-For N turbines the centralized state has `9*N + 1` entries:
+For N turbines the centralized state has `64*N + 1` entries:
 
-1. `3*N` local observation values, scaled by [10,360,180].
+1. `3*N` rotor-averaged wind features, divided by [10,360,90].
 2. Remaining episode fraction at index `3*N`.
 3. N instantaneous turbine powers divided by the 10 MW rating.
-4. Five yaw-history samples per turbine at lags 5,10,20,30,40 ticks.
+4. Twenty rotor wind snapshots per turbine at lags 5, 10, 15, …, 100 simulation
+   steps. Each snapshot uses the same three features and divisors as the current
+   rotor wind. Lags that precede episode start use the initial measurement.
 
-For the default square this is **37 inputs**, with time remaining at **index 12**.
+For the default square this is **257 inputs**, with time remaining at **index 12**.
 The runner obtains the index from the environment and passes it explicitly to
 `HorizonScaledCritic`; it no longer assumes index 6.
 
@@ -118,7 +122,7 @@ constructs a scenario without resetting or advancing the simulator.
 ## 3. Dynamic wind, actions, and simulation ticks
 
 At measurement tick k the environment exposes ambient wind from `scenario.sample(k*dt)`.
-Actors see the local wake-model wind at that tick, which can differ from ambient.
+Actors see the local wake-model wind at their forward sampling point at that tick.
 The selected yaw rate changes absolute rotor heading over the next interval.
 
 OFF resumes after its measurement yield, applies the current ambient head,
@@ -175,7 +179,7 @@ those T+1 rows. The numeric and rendered trajectories can be compared directly.
 | `rollout_steps.csv` | Every training interval, all agents, rewards/values/advantages plus scenario/seed and interval-end ambient conditions |
 | `evaluation_metrics.csv` | Policy, farm and individual energies/returns, scenario ID, seed, turbine count, and rating |
 | `*_steps.csv` evaluation files | Physical per-tick states matching numeric evaluation or MP4 frames |
-| `models/checkpoint_metadata.json` | Format 6, N, layout, rating, time index, critic input shape and value conventions |
+| `models/checkpoint_metadata.json` | Format 8, wind input divisors, N, layout, rating, time index, critic history lags, input shape and value conventions |
 | `models/actor_agentI.pt` | One actor per turbine |
 | `models/individual_critic_agentI.pt` | One individual residual value model per turbine |
 | `models/critic.pt` | The single shared farm critic |
@@ -239,7 +243,7 @@ obs = env.reset(scenario=scenario)  # env duration must match the recorded durat
 | `train_mappo.py` | Wind/layout CLI, model and wind seed logging, N-derived runner configuration, explicit held-out replay and numeric state files |
 | `shared_critic_runner.py: __init__` | Agent-space validation and environment-provided time index; builds N actors/value models around one farm critic |
 | `shared_critic_runner.py: warmup/insert/_register_scenario` | Full scenario archive and terminal-before-reset attribution |
-| `shared_critic_runner.py: metric/trace writers, save/restore` | Seed/ambient trace columns and format-6 structural checkpoint validation |
+| `shared_critic_runner.py: metric/trace writers, save/restore` | Seed/ambient trace columns and format-8 checkpoint validation |
 | `evaluate_wind_farm.py` | N-independent results, physical trajectory snapshots and rate-limited dynamic baseline |
 | `wind_farm_video.py` | Four-agent display, current ambient/scenario label, explicit scenario replay and frame-matching CSV |
 | `plot_training_loss.py` | Greedy evaluation energy for each turbine and shared critic loss |
@@ -252,7 +256,7 @@ obs = env.reset(scenario=scenario)  # env duration must match the recorded durat
 ## 8. Verification and interpretation
 
 The tests cover four-turbine geometry and 40 MW reward arithmetic; N-shaped
-measurements/actions/dones; 37-feature critic state and time index 12; independent
+measurements/actions/dones; 257-feature critic state and time index 12; independent
 actors/individual critics with one farm-critic update stream; checkpoint mismatch
 rejection; wind-mode toggles; independent and repeatable seeds; global-RNG
 isolation; JSON replay; smooth final partial intervals; north crossings; dynamic

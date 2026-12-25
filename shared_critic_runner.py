@@ -18,6 +18,11 @@ from horizon_critic import HorizonScaledCritic
 from runner.separated.env_runner import EnvRunner as SeparatedRunner
 from utils.separated_buffer import SeparatedReplayBuffer
 from utils.util import get_gard_norm
+from wind_farm_env import CRITIC_HISTORY_LAGS_STEPS, WIND_INPUT_DIVISORS
+
+
+def _scale_actor_wind_inputs(base, inputs):
+    return (inputs[0] / base.wind_input_divisors,)
 
 
 def _discounted_returns(rewards, masks, gamma):
@@ -143,6 +148,13 @@ class SharedCriticRunner(SeparatedRunner):
         self.model_dir = model_dir
         for i, policy in enumerate(self.policy):
             install_bounded_action_head(policy, self.envs.action_space[i])
+            # Rollout actions, PPO likelihoods, and evaluation share this base.
+            # Keep environment observations and reports in physical units.
+            base = policy.actor.base
+            parameter = next(base.parameters())
+            base.register_buffer("wind_input_divisors", parameter.new_tensor(WIND_INPUT_DIVISORS),
+                                 persistent=False)
+            base.register_forward_pre_hook(_scale_actor_wind_inputs)
         self._episode_callback = config.get("episode_callback")
         self._training_scenario_factory = config.get("training_scenario_factory")
         self._completed_episodes = 0
@@ -664,9 +676,11 @@ class SharedCriticRunner(SeparatedRunner):
         env = self.envs.envs[0]
         layout = getattr(env, "layout_d", None)
         return {
-            "format_version": 6, "num_agents": self.num_agents,
+            "format_version": 8, "num_agents": self.num_agents,
             "action_head": "tanh_squashed_gaussian",
+            "wind_input_divisors": list(WIND_INPUT_DIVISORS),
             "critic_observation_shape": list(self.envs.share_observation_space[0].shape),
+            "critic_history_lags_steps": list(CRITIC_HISTORY_LAGS_STEPS),
             "remaining_time_index": self.remaining_time_index,
             "layout_d": None if layout is None else np.asarray(layout).tolist(),
             "total_rated_power_w": getattr(env, "total_rated_power_w", None),
@@ -693,7 +707,8 @@ class SharedCriticRunner(SeparatedRunner):
         metadata = json.loads(metadata_path.read_text())
         expected = self._checkpoint_metadata()
         if any(metadata.get(key) != value for key, value in expected.items()):
-            raise ValueError("Incompatible checkpoint; format 6 requires matching agent count, layout, ratings and critic schema.")
+            raise ValueError("Incompatible checkpoint; format 8 requires matching wind input scaling, "
+                             "agent count, layout, ratings and critic history schema.")
         if not (directory / "critic.pt").is_file():
             raise ValueError("Expected a shared-critic checkpoint (critic.pt); start a new run for old checkpoints.")
         for i, policy in enumerate(self.policy):
