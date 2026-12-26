@@ -35,6 +35,21 @@ class WindProfileTests(unittest.TestCase):
         np.testing.assert_array_equal(combined.speeds_m_s, self.generate("speed").speeds_m_s)
         np.testing.assert_array_equal(combined.directions_deg, self.generate("direction").directions_deg)
 
+    def test_episode_constant_wind_varies_reproducibly_between_episodes(self):
+        config = WindProfileConfig(mode="both", seed=120, hold_per_episode=True)
+        first = make_wind_scenario(config, 800, 8, 270, 0)
+        second = make_wind_scenario(config, 800, 8, 270, 1)
+        self.assertEqual(first.to_dict(), make_wind_scenario(config, 800, 8, 270, 0).to_dict())
+        self.assertNotEqual(first.sample(0)[0], second.sample(0)[0])
+        self.assertNotEqual(first.sample(0)[1], second.sample(0)[1])
+        for profile in (first, second):
+            speed, direction = profile.sample(0)
+            self.assertTrue(6 <= speed <= 10)
+            self.assertTrue(255 <= direction <= 285)
+            np.testing.assert_array_equal(profile.times_s, [0, 800])
+            replay = WindScenario.from_dict(profile.to_dict())
+            np.testing.assert_allclose(replay.sample([0, 120, 800]), [[speed] * 3, [direction] * 3])
+
     def test_short_final_interval_preserves_speed_transition_rate(self):
         config = WindProfileConfig(mode="both", seed=31, knot_interval_s=30,
                                    speed_min=6, speed_max=10, direction_half_width=15)

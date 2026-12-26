@@ -125,6 +125,13 @@ At measurement tick k the environment exposes ambient wind from `scenario.sample
 Actors see the local wake-model wind at their forward sampling point at that tick.
 The selected yaw rate changes absolute rotor heading over the next interval.
 
+The environment sizes the FLORIDyn wake-history chain for the longest horizontal
+distance between two turbines plus one rotor diameter. It divides that distance
+by the distance advected in one step at 6 m/s, or at the scenario's minimum wind
+speed if lower, rounds up, and adds one point for the rotor. At the default 4 s
+timestep, the six-turbine layout uses 102 points per turbine for wind at or above
+6 m/s. This chain is separate from the critic's history of rotor measurements.
+
 OFF resumes after its measurement yield, applies the current ambient head,
 propagates existing histories, and invokes the controller. The controller's update
 then installs wind at `(k+1)*dt` into the new ambient-history head, before the next

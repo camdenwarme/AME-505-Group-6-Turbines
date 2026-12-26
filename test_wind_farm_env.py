@@ -10,6 +10,7 @@ from unittest.mock import patch
 import numpy as np
 
 from fdynsim import FDynSim, REPO
+from train_mappo_6_turbines import SIX_TURBINE_LAYOUT
 from wind_farm_env import WindFarmEnv
 from wind_profiles import WindProfileConfig, WindScenario
 
@@ -19,6 +20,22 @@ def two_env(*args, **kwargs):
 
 
 class WindFarmEnvTests(unittest.TestCase):
+    def test_wake_history_covers_farm_and_respects_slower_replayed_wind(self):
+        env = WindFarmEnv(episode_length=1, layout=SIX_TURBINE_LAYOUT)
+        try:
+            for speed, expected_count in ((6.0, 102), (5.0, 122)):
+                with self.subTest(speed=speed):
+                    scenario = WindScenario([0, 4], [speed, speed], [270, 270])
+                    env.reset(scenario=scenario)
+                    for turbine in env.interface.wind_farm.turbines:
+                        points = turbine.observation_points.get_world_coord()
+                        self.assertEqual(len(points), expected_count)
+                        np.testing.assert_allclose(points[-1] - points[0],
+                                                   [(expected_count - 1) * speed * env.dt, 0, 0],
+                                                   atol=1e-9)
+        finally:
+            env.close()
+
     def test_four_turbine_square_shapes_energy_and_metadata(self):
         env = WindFarmEnv(episode_length=2)
         try:

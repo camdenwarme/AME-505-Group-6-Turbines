@@ -20,7 +20,9 @@ def main(*, default_layout=None):
     bootstrap.add_argument("--layout-file", type=Path, default=None,
                            help=f"JSON array of [x,y] or [x,y,z] turbine positions in rotor diameters; default {default_scenario}.")
     bootstrap.add_argument("--wind-mode", choices=("off", "speed", "direction", "both"), default="off",
-                           help="Toggle seeded, time-varying wind inside every episode.")
+                           help="Select which wind quantities are randomized.")
+    bootstrap.add_argument("--hold-wind-per-episode", action="store_true",
+                           help="Draw each randomized wind quantity once and hold it for the episode.")
     bootstrap.add_argument("--wind-seed", type=int, default=None,
                            help="Training wind seed; defaults to the model seed.")
     bootstrap.add_argument("--eval-wind-seed", type=int, default=None,
@@ -127,7 +129,8 @@ def main(*, default_layout=None):
         wind_settings = dict(mode=args.wind_mode, speed_min=args.wind_speed_min,
                              speed_max=args.wind_speed_max,
                              direction_half_width=args.wind_direction_half_width,
-                             knot_interval_s=args.wind_knot_interval)
+                             knot_interval_s=args.wind_knot_interval,
+                             hold_per_episode=args.hold_wind_per_episode)
         train_wind = WindProfileConfig(seed=args.wind_seed, **wind_settings)
         eval_wind = WindProfileConfig(seed=args.eval_wind_seed, **wind_settings)
         layout = default_layout if args.layout_file is None else json.loads(args.layout_file.read_text())

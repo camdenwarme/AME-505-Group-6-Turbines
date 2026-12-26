@@ -27,6 +27,7 @@ from wind_profiles import WindProfileConfig, WindScenario, make_wind_scenario
 
 MAX_YAW_RATE_DEG_S = 6.0
 WIND_SENSOR_OFFSET_M = 5.0
+WAKE_HISTORY_DESIGN_SPEED_M_S = 6.0
 WIND_INPUT_DIVISORS = (10.0, 360.0, 90.0)  # Speed, wind direction, relative yaw.
 CRITIC_HISTORY_LAGS_STEPS = tuple(range(5, 101, 5))
 
@@ -203,6 +204,15 @@ class WindFarmEnv:
         farm.update(layout_x=self.layout_d[:, 0].tolist(), layout_y=self.layout_d[:, 1].tolist(),
                     layout_z=self.layout_d[:, 2].tolist(),
                     turbine_type=[farm["turbine_type"][0]] * self.num_agents)
+        # Wake observation points advect horizontally. Use the longest pair
+        # separation in any direction and allow one extra rotor diameter.
+        xy = self.layout_d[:, :2]
+        separation_d = np.linalg.norm(xy[:, None, :] - xy[None, :, :], axis=-1).max()
+        coverage_m = (separation_d + 1.0) * farm["diameter"][0]
+        design_speed = min(WAKE_HISTORY_DESIGN_SPEED_M_S, float(scenario.speeds_m_s.min()))
+        intervals = max(1, int(np.ceil(coverage_m / (design_speed * self.dt))))
+        # One point starts at the rotor, so N points span N - 1 intervals.
+        settings["solver"]["settings"]["n_op"] = intervals + 1
         # Retain padding around the configured farm in the native case bounds.
         farm["boundaries_xyz"] = [float(self.layout_d[:, 0].min() - 2),
                                   float(self.layout_d[:, 0].max() + 2),

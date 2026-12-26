@@ -48,6 +48,7 @@ class WindProfileConfig:
     speed_max: float = 10.0
     direction_half_width: float = 15.0
     knot_interval_s: float = 120.0
+    hold_per_episode: bool = False
 
     def __post_init__(self):
         if self.mode not in MODES:
@@ -198,8 +199,8 @@ def make_wind_scenario(config, duration_s, base_speed, base_direction, episode_i
     speed_sequence, direction_sequence = np.random.SeedSequence(episode_seed).spawn(2)
     speed_rng = np.random.default_rng(speed_sequence)
     direction_rng = np.random.default_rng(direction_sequence)
-    if config.mode == "off":
-        full_times = np.array([0.0, duration_s])
+    if config.mode == "off" or config.hold_per_episode:
+        full_times = np.array([0.0])
     else:
         full_times = np.arange(int(np.ceil(duration_s / config.knot_interval_s)) + 1,
                                dtype=float) * config.knot_interval_s

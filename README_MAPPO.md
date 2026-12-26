@@ -107,6 +107,7 @@ The `--wind-mode` switch enables seeded time-varying wind inside every episode:
 | `--wind-mode speed` | Random speed knots; fixed base direction. |
 | `--wind-mode direction` | Fixed base speed; random direction knots. |
 | `--wind-mode both` | Random speed and direction knots. |
+| `--hold-wind-per-episode` | Draw each enabled wind quantity once per episode and hold it through the end. With `--wind-mode both`, both speed and direction stay constant within each episode. |
 | `--wind-seed` | Training-wind seed; defaults to `--seed`. |
 | `--eval-wind-seed` | Evaluation-wind seed; defaults to `--seed`, using a separate stream. |
 | `--wind-speed-min`, `--wind-speed-max` | Random speed knot bounds; defaults 6 and 10 m/s. |
